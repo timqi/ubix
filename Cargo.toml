@@ -37,6 +37,8 @@ zip = { version = "3", default-features = false, features = ["deflate"] }
 log = "0.4"
 env_logger = { version = "0.11", default-features = false, features = ["humantime"] }
 serde_yml = "0.0.13"
+# `upgrade` runs tools in parallel: a bounded par_iter over blocking installs/subprocesses.
+rayon = "1"
 
 [dev-dependencies]
 

@@ -25,8 +25,23 @@ pub const REPORT_SCHEMA_VERSION: u32 = 1;
 /// Serialize `value` as the single JSON document on stdout.
 pub fn emit<T: Serialize>(value: &T) -> Result<()> {
     let text = serde_json::to_string_pretty(value).context("serializing --json report")?;
+    // Tests read the document back instead of printing it.
+    #[cfg(test)]
+    EMITTED.with(|e| *e.borrow_mut() = Some(text));
+    #[cfg(not(test))]
     println!("{text}");
     Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    static EMITTED: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The last document [`emit`] produced on this thread (tests only).
+#[cfg(test)]
+pub fn take_emitted() -> Option<String> {
+    EMITTED.with(|e| e.borrow_mut().take())
 }
 
 // ---------------------------------------------------------------- list ----

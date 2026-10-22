@@ -28,8 +28,9 @@ impl CommandOutput {
     }
 }
 
-/// Abstraction over running external programs.
-pub trait CommandRunner {
+/// Abstraction over running external programs. `Send + Sync` so `upgrade` can
+/// share one runner across its worker threads.
+pub trait CommandRunner: Send + Sync {
     /// Run `program` with `args` and optional environment overrides, capturing output.
     fn run(
         &self,
@@ -195,6 +196,23 @@ pub struct RecordedCall {
     pub cwd: Option<PathBuf>,
 }
 
+/// Thread-safe call log for [`MockRunner`]. Keeps a `RefCell`-like `borrow()` /
+/// `borrow_mut()` API so tests read it the same way.
+#[allow(dead_code)]
+#[derive(Debug, Default, Clone)]
+pub struct CallLog(std::sync::Arc<std::sync::Mutex<Vec<RecordedCall>>>);
+
+#[allow(dead_code)]
+impl CallLog {
+    pub fn borrow(&self) -> std::sync::MutexGuard<'_, Vec<RecordedCall>> {
+        self.0.lock().unwrap()
+    }
+
+    pub fn borrow_mut(&self) -> std::sync::MutexGuard<'_, Vec<RecordedCall>> {
+        self.0.lock().unwrap()
+    }
+}
+
 /// Deterministic mock runner for unit tests. Later milestones use this to test
 /// uv/fnm/cargo/go handlers without touching the system. It is part of the
 /// established test seam and is currently exercised only from tests. It also
@@ -206,9 +224,9 @@ pub struct MockRunner {
     pub responses: HashMap<String, CommandOutput>,
     /// Programs considered present on PATH.
     pub present: Vec<String>,
-    /// Recorded invocations, newest last. Shared (`Rc`) so a test can keep a
-    /// handle after boxing the runner into an `App`.
-    pub calls: std::rc::Rc<std::cell::RefCell<Vec<RecordedCall>>>,
+    /// Recorded invocations, newest last. Shared so a test can keep a handle
+    /// after boxing the runner into an `App`.
+    pub calls: CallLog,
 }
 
 #[allow(dead_code)]
@@ -234,7 +252,7 @@ impl MockRunner {
     }
 
     /// A handle onto the call log that outlives moving the runner into a `Box`.
-    pub fn calls_handle(&self) -> std::rc::Rc<std::cell::RefCell<Vec<RecordedCall>>> {
+    pub fn calls_handle(&self) -> CallLog {
         self.calls.clone()
     }
 

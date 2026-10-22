@@ -18,6 +18,7 @@ mod engine;
 mod hooks;
 mod http;
 mod outdated;
+mod parallel;
 mod paths;
 mod platform;
 mod prefix_dev;
@@ -68,5 +69,8 @@ fn init_logger(verbosity: Verbosity) {
     // `Env` honors RUST_LOG when present, else uses our default.
     env_logger::Builder::from_env(Env::default().default_filter_or(default))
         .format_timestamp(None)
+        // Through the progress capture so parallel `upgrade` workers' log
+        // lines stay inside their own tool's block.
+        .target(env_logger::Target::Pipe(Box::new(progress::LogSink)))
         .init();
 }

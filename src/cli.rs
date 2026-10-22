@@ -9,6 +9,7 @@ use crate::engine::UbiEngine;
 use crate::hooks::{self, Hook};
 use crate::http::{HttpClient, ReqwestClient};
 use crate::outdated::{self, Latest};
+use crate::parallel;
 use crate::paths::Paths;
 use crate::remove;
 use crate::report::{self, Action, UpgradeEntry};
@@ -709,39 +710,85 @@ impl App {
             }
         }
 
-        // 5) Per-tool action decision + execution over declared tools.
+        // 5) Per-tool action decision + execution over declared tools, in
+        //    parallel: workers only decide and install. This thread saves state
+        //    as each tool lands (so an interrupted run keeps what finished),
+        //    then reports and runs post_install hooks in declared order.
+        //    `before` snapshots each record, as the saves overwrite it.
+        let before: Vec<(&String, Option<ToolRecord>)> = selection
+            .declared
+            .iter()
+            .map(|name| (name, state!().tool(name).cloned()))
+            .collect();
+        let runs = parallel::run(
+            &before,
+            |(name, _)| upgrade_lane(&cfg, &cfg.tools[*name]),
+            |(name, _)| format!("`{name}`"),
+            |(name, installed)| {
+                let name: &String = name;
+                let tool = &cfg.tools[name];
+                let installed = installed.as_ref();
+                let decided = cfg.parsed_spec(tool).and_then(|parsed| {
+                    self.decide_action(&cfg, &parsed, tool, installed, lts_jumped, args.force)
+                });
+                let done = match &decided {
+                    Ok(UpgradeAction::Install { .. } | UpgradeAction::Upgrade { .. })
+                        if !dry_run =>
+                    {
+                        // A missing tool is a fresh INSTALL (e.g. `uv tool install`),
+                        // not an upgrade — routing it through upgrade_tool would run
+                        // `uv tool upgrade` on a not-yet-installed package and fail.
+                        Some(match installed {
+                            Some(_) => {
+                                step!("upgrading `{name}`");
+                                self.upgrade_tool(&cfg, name, tool)
+                            }
+                            None => {
+                                step!("installing `{name}`");
+                                self.install_tool(&cfg, name, tool, false)
+                            }
+                        })
+                    }
+                    _ => None,
+                };
+                (decided, done)
+            },
+            |i, (_, done)| {
+                if let (Some(Ok(record)), Some(locked)) = (done, locked_opt.as_mut()) {
+                    locked.state.tools.insert(before[i].0.clone(), record.clone());
+                    locked.save()?;
+                }
+                Ok(())
+            },
+        )?;
+
         let mut changed = 0usize;
-        for name in &selection.declared {
+        // Per-tool failures; under --json they only ride in the report.
+        let mut failures: Vec<(String, anyhow::Error)> = Vec::new();
+        let mut entries: Vec<UpgradeEntry> = Vec::new();
+        // (entry index, tool, install paths) whose post_install runs after the save.
+        let mut post: Vec<(usize, &String, Vec<std::path::PathBuf>)> = Vec::new();
+        for ((name, installed), (decided, done)) in before.iter().zip(runs) {
+            let name: &String = name;
             let tool = &cfg.tools[name];
-            let installed = state!().tool(name).cloned();
             let from = installed.as_ref().map(|r| r.installed_version.clone());
 
-            let decided = cfg.parsed_spec(tool).and_then(|parsed| {
-                self.decide_action(
-                    &cfg,
-                    &parsed,
-                    tool,
-                    installed.as_ref(),
-                    lts_jumped,
-                    args.force,
-                )
-            });
             let action = match decided {
                 Ok(a) => a,
-                Err(e) if self.json => {
-                    rep.push(
+                Err(e) => {
+                    entries.push(
                         UpgradeEntry::new(name, Action::Failed)
                             .versions(from, None)
                             .error(format!("{e:#}")),
                     );
+                    failures.push((name.clone(), e));
                     continue;
                 }
-                Err(e) => return Err(e),
             };
 
             match action {
                 UpgradeAction::Skip { reason, pinned, target } => {
-                    rep.push(
+                    entries.push(
                         UpgradeEntry::new(
                             name,
                             if pinned { Action::PinnedSkip } else { Action::Skipped },
@@ -752,7 +799,7 @@ impl App {
                     if dry_run {
                         self.say(format!(
                             "{name:20} {:16} action: skip ({reason})",
-                            installed_ver(&installed)
+                            installed_ver(installed)
                         ));
                     } else {
                         self.say(format!("skip `{name}`: {reason}"));
@@ -764,10 +811,10 @@ impl App {
                     if dry_run {
                         self.say(format!(
                             "{name:20} {:16} -> {} action: {verb}",
-                            installed_ver(&installed),
+                            installed_ver(installed),
                             latest.as_deref().unwrap_or("latest"),
                         ));
-                        rep.push(
+                        entries.push(
                             UpgradeEntry::new(
                                 name,
                                 if is_install {
@@ -783,36 +830,20 @@ impl App {
                         }
                         continue;
                     }
-                    match &installed {
-                        Some(_) => step!("upgrading `{name}`"),
-                        None => step!("installing `{name}`"),
-                    }
-                    // A missing tool is a fresh INSTALL (e.g. `uv tool install`),
-                    // not an upgrade — routing it through upgrade_tool would run
-                    // `uv tool upgrade` on a not-yet-installed package and fail.
-                    let done = if is_install {
-                        self.install_tool(&cfg, name, tool, false)
-                    } else {
-                        self.upgrade_tool(&cfg, name, tool)
-                    };
-                    let record = match done {
+                    let record = match done.expect("non-dry-run install/upgrade always runs") {
                         Ok(r) => r,
-                        Err(e) if self.json => {
-                            rep.push(
+                        Err(e) => {
+                            entries.push(
                                 UpgradeEntry::new(name, Action::Failed)
                                     .versions(from, latest)
                                     .error(format!("{e:#}")),
                             );
+                            failures.push((name.clone(), e));
                             continue;
                         }
-                        Err(e) => return Err(e),
                     };
                     let to = record.installed_version.clone();
-                    let install_paths = record.install_paths.clone();
-                    if let Some(locked) = locked_opt.as_mut() {
-                        locked.state.tools.insert(name.clone(), record);
-                        locked.save()?;
-                    }
+                    let install_paths = record.install_paths;
                     changed += 1;
                     // Report what actually changed, not just that something did:
                     // an install shows the landed version, an upgrade shows
@@ -823,23 +854,45 @@ impl App {
                         from.as_deref(),
                         &to,
                     ));
-                    let mut entry = UpgradeEntry::new(
-                        name,
-                        if is_install { Action::Installed } else { Action::Upgraded },
-                    )
-                    .versions(from, Some(to));
-                    // post_install runs after every install/upgrade that actually
-                    // changed the tool (state is already saved). A failure keeps
-                    // the action truthful (the tool IS installed) and rides in
-                    // `error`, which makes the run fail.
-                    match self.run_post_install(&cfg, name, tool, &install_paths) {
-                        Ok(()) => {}
-                        Err(e) if self.json => entry = entry.error(format!("{e:#}")),
-                        Err(e) => return Err(e),
-                    }
-                    rep.push(entry);
+                    entries.push(
+                        UpgradeEntry::new(
+                            name,
+                            if is_install { Action::Installed } else { Action::Upgraded },
+                        )
+                        .versions(from, Some(to)),
+                    );
+                    post.push((entries.len() - 1, name, install_paths));
                 }
             }
+        }
+        // post_install runs after every install/upgrade that actually changed
+        // the tool (state is already saved). A failure keeps the action truthful
+        // (the tool IS installed) and rides in `error`, which makes the run fail.
+        for (i, name, install_paths) in post {
+            if let Err(e) = self.run_post_install(&cfg, name, &cfg.tools[name], &install_paths) {
+                entries[i].error = Some(format!("{e:#}"));
+                failures.push((name.clone(), e));
+            }
+        }
+        for entry in entries {
+            rep.push(entry);
+        }
+        // Without --json a failure fails the run here, after every other tool
+        // finished and was recorded (and before the node default is advanced).
+        if !self.json && !failures.is_empty() {
+            if failures.len() == 1 {
+                return Err(failures.remove(0).1);
+            }
+            for (name, e) in &failures {
+                eprintln!("error: upgrading `{name}`: {e:#}");
+            }
+            let failed: Vec<&str> = failures.iter().map(|(n, _)| n.as_str()).collect();
+            bail!(
+                "{} of {} tool(s) failed: {}",
+                failures.len(),
+                selection.declared.len(),
+                failed.join(", ")
+            );
         }
 
         // 6) Record the (possibly new) node default — ONLY on `--all` and not
@@ -2165,6 +2218,18 @@ fn installed_ver(installed: &Option<ToolRecord>) -> String {
         .unwrap_or_else(|| "(none)".into())
 }
 
+/// `upgrade`'s parallel lane for a tool (see [`parallel::run`]): package managers
+/// with one shared global store (npm, cargo, uv tools, pixi global) queue per
+/// source; release downloads (github/gitlab/url) and go each run on their own.
+fn upgrade_lane(cfg: &Config, tool: &ToolConfig) -> Option<SourceKind> {
+    let source = cfg.parsed_spec(tool).ok()?.source;
+    matches!(
+        source,
+        SourceKind::Npm | SourceKind::Cargo | SourceKind::Pypi | SourceKind::Pixi
+    )
+    .then_some(source)
+}
+
 /// The per-tool action chosen by `decide_action`. `latest` carries the target
 /// version string for the dry-run report (pin value or queried latest); `None`
 /// means "install/reinstall to whatever the source resolves".
@@ -3414,7 +3479,7 @@ mod tests {
     const HOOK_URL: &str = "https://example.invalid/rtk";
     const HOOK_KEY: &str = "rtk init -g --agent pi";
 
-    type CallLog = std::rc::Rc<std::cell::RefCell<Vec<crate::runner::RecordedCall>>>;
+    use crate::runner::CallLog;
 
     /// A throwaway config/state/install_dir triple holding one `rtk` tool with
     /// `post_install`/`pre_remove` hooks. Returns the tempdir (keep it alive),
@@ -3488,13 +3553,13 @@ mod tests {
     /// after `fnm default`), which the static canned responses can't express.
     struct SeqNodeRunner {
         inner: MockRunner,
-        node_versions: std::cell::RefCell<Vec<&'static str>>,
+        node_versions: std::sync::Mutex<Vec<&'static str>>,
     }
 
     impl CommandRunner for SeqNodeRunner {
         fn run(&self, program: &str, args: &[&str], envs: &[(&str, &str)]) -> Result<CommandOutput> {
             if format!("{program} {}", args.join(" ")) == FNM_NODE_VERSION {
-                return Ok(ok_out(self.node_versions.borrow_mut().remove(0)));
+                return Ok(ok_out(self.node_versions.lock().unwrap().remove(0)));
             }
             self.inner.run(program, args, envs)
         }
@@ -3667,5 +3732,150 @@ mod tests {
         let rec = state.tool("rtk").expect("orphan must survive a failed pre_remove");
         assert!(rec.install_paths[0].exists());
         assert_eq!(log.borrow().last().unwrap().args, vec!["init", "--uninstall"]);
+    }
+
+    // ---- parallel upgrade ----
+
+    /// Many `url:` tools upgraded through the parallel path: every tool that
+    /// landed is recorded in the one state write even when others fail, and a
+    /// multi-failure run names each failed tool.
+    #[test]
+    fn parallel_upgrade_records_every_success_and_names_each_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let mut cfg = Config::default();
+        cfg.settings.install_dir = bin.to_string_lossy().into_owned();
+        let mut http = MockHttp::new();
+        let names: Vec<String> = (0..9).map(|i| format!("t{i}")).collect();
+        for n in &names {
+            let url = format!("https://example.invalid/{n}");
+            cfg.tools.insert(n.clone(), ToolConfig::from_spec(format!("url:{url}")));
+            // t3 and t7 have no download → their installs fail.
+            if n != "t3" && n != "t7" {
+                http = http.with_bytes(&url, format!("#!/bin/sh\necho {n}\n").into_bytes());
+            }
+        }
+        cfg.save(&dir.path().join("config.toml")).unwrap();
+        let app = App {
+            paths: Paths { config_dir: dir.path().to_path_buf(), data_dir: dir.path().to_path_buf() },
+            runner: Box::new(MockRunner::new()),
+            http: Box::new(http),
+            verbosity: crate::progress::Verbosity::Quiet,
+            assume_yes: false,
+            json: false,
+        };
+
+        let err = app.cmd_upgrade(upgrade_args(false, false)).unwrap_err().to_string();
+        assert!(err.contains("2 of 9 tool(s) failed: t3, t7"), "{err}");
+        let state = read_state_no_lock(&dir.path().join("state.toml")).unwrap();
+        for n in &names {
+            match n.as_str() {
+                "t3" | "t7" => assert!(state.tool(n).is_none(), "{n}"),
+                _ => {
+                    let rec = state.tool(n).unwrap_or_else(|| panic!("{n} not recorded"));
+                    let body = std::fs::read_to_string(&rec.install_paths[0]).unwrap();
+                    assert!(body.contains(&format!("echo {n}")), "{n}: {body}");
+                }
+            }
+        }
+    }
+
+    /// `--json` over a mix of queued (cargo) and parallel (url) tools with
+    /// failures in both: `tools[]` stays in config order, the failed count is
+    /// exact, and every success is in state.
+    #[test]
+    fn parallel_upgrade_json_keeps_config_order_and_counts_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let mut cfg = Config::default();
+        cfg.settings.install_dir = bin.to_string_lossy().into_owned();
+        let root = cargo::root_for(&bin).to_string_lossy().into_owned();
+        let mut http = MockHttp::new();
+        let mut runner = MockRunner::new().with_present("cargo");
+        // (name, failing?) — cargo tools share one serial lane, url tools don't.
+        let tools = [
+            ("a-url", false),
+            ("b-cargo", false),
+            ("c-url", true),
+            ("d-cargo", true),
+            ("e-url", false),
+            ("f-cargo", false),
+            ("g-url", false),
+            ("h-url", false),
+        ];
+        for (name, bad) in tools {
+            let krate = name.replace('-', "");
+            let tool = if name.ends_with("cargo") {
+                let tool = ToolConfig::from_spec(format!("cargo:{krate}"));
+                let key = format!("cargo {}", cargo::install_args(&tool, &krate, &root).join(" "));
+                runner = if bad {
+                    runner.expect(
+                        &key,
+                        CommandOutput { status: 101, stdout: String::new(), stderr: "boom".into() },
+                    )
+                } else {
+                    let exe = bin.join(&krate);
+                    runner
+                        .expect(&key, ok_out(&format!("Installing {}\n", exe.display())))
+                        .expect(&format!("{} --version", exe.display()), ok_out(&format!("{krate} 1.2.3\n")))
+                };
+                tool
+            } else {
+                let url = format!("https://example.invalid/{krate}");
+                if !bad {
+                    http = http.with_bytes(&url, b"#!/bin/sh\n".to_vec());
+                }
+                ToolConfig::from_spec(format!("url:{url}"))
+            };
+            cfg.tools.insert(name.into(), tool);
+        }
+        cfg.save(&dir.path().join("config.toml")).unwrap();
+        let app = App {
+            paths: Paths { config_dir: dir.path().to_path_buf(), data_dir: dir.path().to_path_buf() },
+            runner: Box::new(runner),
+            http: Box::new(http),
+            verbosity: crate::progress::Verbosity::Quiet,
+            assume_yes: false,
+            json: true,
+        };
+
+        let err = app.cmd_upgrade(upgrade_args(false, false)).unwrap_err().to_string();
+        assert!(err.contains("2 tool(s) failed"), "{err}");
+        let doc: serde_json::Value =
+            serde_json::from_str(&report::take_emitted().expect("one JSON document")).unwrap();
+        let got: Vec<(&str, &str)> = doc["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| (t["name"].as_str().unwrap(), t["action"].as_str().unwrap()))
+            .collect();
+        let want: Vec<(&str, &str)> = tools
+            .iter()
+            .map(|&(n, bad)| (n, if bad { "failed" } else { "installed" }))
+            .collect();
+        assert_eq!(got, want);
+        assert_eq!(doc["summary"]["failed"], 2, "{doc}");
+        assert_eq!(doc["tools"][1]["to_version"], "1.2.3", "{doc}");
+        assert!(doc["tools"][3]["error"].as_str().unwrap().contains("boom"), "{doc}");
+
+        let state = read_state_no_lock(&dir.path().join("state.toml")).unwrap();
+        for (name, bad) in tools {
+            assert_eq!(state.tool(name).is_none(), bad, "{name}");
+        }
+    }
+
+    #[test]
+    fn upgrade_lanes_queue_package_managers_only() {
+        let cfg = Config::default();
+        let lane = |spec: &str| upgrade_lane(&cfg, &ToolConfig::from_spec(spec.to_string()));
+        assert_eq!(lane("npm:wrangler"), Some(SourceKind::Npm));
+        assert_eq!(lane("cargo:ripgrep"), Some(SourceKind::Cargo));
+        assert_eq!(lane("pypi:ruff"), Some(SourceKind::Pypi));
+        assert_eq!(lane("pixi:vim"), Some(SourceKind::Pixi));
+        assert_eq!(lane("github:sharkdp/fd"), None);
+        assert_eq!(lane("go:golang.org/x/tools/gopls"), None);
+        assert_eq!(lane("url:https://example.invalid/x"), None);
     }
 }
