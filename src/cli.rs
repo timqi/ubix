@@ -82,7 +82,7 @@ pub enum Command {
     Remove(RemoveArgs),
     #[command(
         about = "Install missing, upgrade to latest, and converge pinned tools.",
-        long_about = "Install missing, upgrade to latest, and converge pinned tools.\n\nActs on the named tools, or every declared tool with --all (one of the two is required). A tool already at its target version is skipped; --force reinstalls it. Pinned `tag`/`version` tools converge to the pin. --dry-run reports installed vs latest and the chosen action without touching anything. --prune removes orphans (in state but not config)."
+        long_about = "Install missing, upgrade to latest, and converge pinned tools.\n\nActs on the named tools, or every declared tool with --all (one of the two is required). A tool already at its target version is skipped; --force reinstalls it. Pinned `tag`/`version` tools converge to the pin. --dry-run reports installed vs latest and the chosen action without touching anything. --prune removes orphans (in state but not config). --node-lts first moves the fnm default node to the latest LTS (npm tools are then reinstalled on it); systemd units that hard-code the old node path must be updated to match."
     )]
     Upgrade(UpgradeArgs),
     /// List declared and installed tools.
@@ -199,6 +199,13 @@ pub struct UpgradeArgs {
     /// Remove orphaned tools in scope (state has it, config does not) (§8.3).
     #[arg(long)]
     pub prune: bool,
+    /// First follow the latest Node LTS: `fnm install --lts` and, if it differs
+    /// from the current fnm default, make it the default; npm tools in scope
+    /// are then reinstalled on the new node. No-op when the LTS is unchanged.
+    /// NOTE: this changes the fnm default node — systemd units (or anything
+    /// else) that hard-code the old node's path must be updated to match.
+    #[arg(long)]
+    pub node_lts: bool,
     /// Block waiting for the state lock instead of failing fast.
     #[arg(long)]
     pub wait: bool,
@@ -554,6 +561,19 @@ impl App {
         if selection.declared.is_empty() && selection.orphans.is_empty() && !args.all {
             // select_targets only returns empty when names is empty AND !all.
             bail!("specify tool names or --all");
+        }
+
+        // 1b) `--node-lts`: move the fnm default to the latest LTS first, so the
+        //     LTS-jump detection below reinstalls npm tools on it.
+        if args.node_lts {
+            if dry_run {
+                self.say("would run `fnm install --lts` and make it the fnm default if newer");
+            } else if let Some((old, new)) = follow_node_lts(self.runner.as_ref())? {
+                self.say(format!(
+                    "fnm default node {} -> {new} (latest LTS)",
+                    old.as_deref().unwrap_or("none")
+                ));
+            }
         }
 
         // 2) LTS-jump detection (§5.4): if the live fnm default differs from the
@@ -1956,26 +1976,62 @@ fn run_nodejs_runtime(
 ) -> Result<String> {
     let fnm = install_dir.join("fnm");
     let fnm_s = fnm.to_string_lossy().into_owned();
+    let default_arg = fnm_install_lts(runner, &fnm_s)?;
+    fnm_set_default(runner, &fnm_s, &default_arg)?;
+    Ok(default_arg)
+}
 
+/// `upgrade --node-lts`: install the latest LTS via the `fnm` on PATH and make
+/// it the fnm default unless it already is. Returns `Some((old, new))` when the
+/// default actually moved, `None` when the LTS is unchanged (no `fnm default`;
+/// with the `lts-latest` fallback, the live default is re-read to decide).
+fn follow_node_lts(runner: &dyn CommandRunner) -> Result<Option<(Option<String>, String)>> {
+    if !runner.which("fnm") {
+        bail!("--node-lts needs fnm; run `ubix bootstrap nodejs` first");
+    }
+    let before = npm::current_default_node(runner);
+    let target = fnm_install_lts(runner, "fnm")?;
+    if before.as_deref() == Some(target.as_str()) {
+        return Ok(None);
+    }
+    fnm_set_default(runner, "fnm", &target)?;
+    if !target.starts_with('v') {
+        // `lts-latest` fallback (no version in fnm's output): only the live
+        // default tells whether the LTS actually moved.
+        let after = npm::current_default_node(runner);
+        return Ok(match after {
+            Some(a) if before.as_deref() != Some(a.as_str()) => Some((before, a)),
+            _ => None,
+        });
+    }
+    Ok(Some((before, target)))
+}
+
+/// `fnm install --lts`; returns the installed `vX.Y.Z` parsed from its output,
+/// else the `lts-latest` alias.
+fn fnm_install_lts(runner: &dyn CommandRunner, fnm: &str) -> Result<String> {
     step!("fnm install --lts…");
     let out = runner
-        .run(&fnm_s, &["install", "--lts"], &[])
+        .run(fnm, &["install", "--lts"], &[])
         .context("running fnm install --lts")?;
     if !out.success() {
         bail!("fnm install --lts failed: {}", out.stderr.trim());
     }
-    // Exact installed version (parsed from output), else the `lts-latest` alias.
     let version = bootstrap::parse_semver_v(&out.stdout)
         .or_else(|| bootstrap::parse_semver_v(&out.stderr));
-    let default_arg = version.unwrap_or_else(|| "lts-latest".to_string());
-    step!("fnm default {default_arg}…");
+    Ok(version.unwrap_or_else(|| "lts-latest".to_string()))
+}
+
+/// `fnm default <arg>`.
+fn fnm_set_default(runner: &dyn CommandRunner, fnm: &str, arg: &str) -> Result<()> {
+    step!("fnm default {arg}…");
     let out = runner
-        .run(&fnm_s, &["default", &default_arg], &[])
+        .run(fnm, &["default", arg], &[])
         .context("running fnm default")?;
     if !out.success() {
         bail!("fnm default failed: {}", out.stderr.trim());
     }
-    Ok(default_arg)
+    Ok(())
 }
 
 /// Probe an installed binary's real version by running it, for backfilling
@@ -3387,7 +3443,140 @@ mod tests {
     }
 
     fn upgrade_args(force: bool, dry_run: bool) -> UpgradeArgs {
-        UpgradeArgs { names: vec![], all: true, force, dry_run, prune: true, wait: false }
+        UpgradeArgs {
+            names: vec![],
+            all: true,
+            force,
+            dry_run,
+            prune: true,
+            node_lts: false,
+            wait: false,
+        }
+    }
+
+    const FNM_NODE_VERSION: &str = "fnm exec --using=default -- node --version";
+
+    #[test]
+    fn follow_node_lts_sets_default_only_when_lts_moved() {
+        // New LTS → `fnm default <ver>` (the PATH fnm, not an install_dir one).
+        let runner = MockRunner::new()
+            .with_present("fnm")
+            .expect(FNM_NODE_VERSION, ok_out("v22.14.0\n"))
+            .expect("fnm install --lts", ok_out("Installing Node v24.11.0 (x64)\n"))
+            .expect("fnm default v24.11.0", ok_out(""));
+        let moved = follow_node_lts(&runner).unwrap();
+        assert_eq!(moved, Some((Some("v22.14.0".into()), "v24.11.0".into())));
+        assert_eq!(runner.last_call().unwrap().args, vec!["default", "v24.11.0"]);
+
+        // LTS unchanged (fnm warns "already installed") → no `fnm default`.
+        let runner = MockRunner::new()
+            .with_present("fnm")
+            .expect(FNM_NODE_VERSION, ok_out("v24.11.0\n"))
+            .expect(
+                "fnm install --lts",
+                CommandOutput {
+                    status: 0,
+                    stdout: "Installing Node v24.11.0 (x64)\n".into(),
+                    stderr: "warning: Version already installed\n".into(),
+                },
+            );
+        assert_eq!(follow_node_lts(&runner).unwrap(), None);
+        assert!(runner.calls.borrow().iter().all(|c| c.args.first().map(String::as_str) != Some("default")));
+    }
+
+    /// `MockRunner` whose `node --version` answers change per call (before /
+    /// after `fnm default`), which the static canned responses can't express.
+    struct SeqNodeRunner {
+        inner: MockRunner,
+        node_versions: std::cell::RefCell<Vec<&'static str>>,
+    }
+
+    impl CommandRunner for SeqNodeRunner {
+        fn run(&self, program: &str, args: &[&str], envs: &[(&str, &str)]) -> Result<CommandOutput> {
+            if format!("{program} {}", args.join(" ")) == FNM_NODE_VERSION {
+                return Ok(ok_out(self.node_versions.borrow_mut().remove(0)));
+            }
+            self.inner.run(program, args, envs)
+        }
+        fn run_in(
+            &self,
+            program: &str,
+            args: &[&str],
+            envs: &[(&str, &str)],
+            cwd: &Path,
+            timeout: std::time::Duration,
+        ) -> Result<CommandOutput> {
+            self.inner.run_in(program, args, envs, cwd, timeout)
+        }
+        fn run_interactive(&self, program: &str, args: &[&str]) -> Result<i32> {
+            self.inner.run_interactive(program, args)
+        }
+        fn which(&self, program: &str) -> bool {
+            self.inner.which(program)
+        }
+    }
+
+    #[test]
+    fn follow_node_lts_lts_latest_fallback_reports_only_a_real_move() {
+        let fallback = || {
+            MockRunner::new()
+                .with_present("fnm")
+                .expect("fnm install --lts", ok_out("done, no version line\n"))
+                .expect("fnm default lts-latest", ok_out(""))
+        };
+        // Live default unchanged after `fnm default lts-latest` → nothing to report.
+        let runner = SeqNodeRunner {
+            inner: fallback(),
+            node_versions: vec!["v24.11.0\n", "v24.11.0\n"].into(),
+        };
+        assert_eq!(follow_node_lts(&runner).unwrap(), None);
+
+        // Live default moved → report the real version, never `lts-latest`.
+        let runner = SeqNodeRunner {
+            inner: fallback(),
+            node_versions: vec!["v22.14.0\n", "v24.11.0\n"].into(),
+        };
+        let moved = follow_node_lts(&runner).unwrap();
+        assert_eq!(moved, Some((Some("v22.14.0".into()), "v24.11.0".into())));
+    }
+
+    #[test]
+    fn follow_node_lts_needs_fnm_and_surfaces_install_failure() {
+        let err = follow_node_lts(&MockRunner::new()).unwrap_err().to_string();
+        assert!(err.contains("ubix bootstrap nodejs"), "{err}");
+
+        let runner = MockRunner::new()
+            .with_present("fnm")
+            .expect(FNM_NODE_VERSION, ok_out("v22.14.0\n"))
+            .expect(
+                "fnm install --lts",
+                CommandOutput { status: 1, stdout: String::new(), stderr: "offline".into() },
+            );
+        let err = follow_node_lts(&runner).unwrap_err().to_string();
+        assert!(err.contains("fnm install --lts failed: offline"), "{err}");
+    }
+
+    #[test]
+    fn upgrade_node_lts_runs_fnm_first_but_not_on_dry_run() {
+        let runner = MockRunner::new()
+            .with_present("fnm")
+            .expect(HOOK_KEY, ok_out(""))
+            .expect(FNM_NODE_VERSION, ok_out("v22.14.0\n"))
+            .expect("fnm install --lts", ok_out("Installing Node v24.11.0 (x64)\n"))
+            .expect("fnm default v24.11.0", ok_out(""));
+        let (_dir, app, log) = hook_fixture(runner, false);
+
+        // --dry-run: reports only, never touches fnm.
+        app.cmd_upgrade(UpgradeArgs { node_lts: true, ..upgrade_args(false, true) }).unwrap();
+        assert!(log.borrow().iter().all(|c| c.program != "fnm"), "{:?}", log.borrow());
+
+        // Real run: fnm install --lts + fnm default happen before any tool work.
+        app.cmd_upgrade(UpgradeArgs { node_lts: true, ..upgrade_args(false, false) }).unwrap();
+        let calls = log.borrow();
+        let argv: Vec<String> =
+            calls.iter().map(|c| format!("{} {}", c.program, c.args.join(" "))).collect();
+        assert_eq!(&argv[..3], [FNM_NODE_VERSION, "fnm install --lts", "fnm default v24.11.0"]);
+        assert_eq!(argv[3], HOOK_KEY);
     }
 
     #[test]

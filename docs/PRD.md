@@ -334,11 +334,13 @@ ubix remove <name...> [--force] [--wait]
       # 卸载（按来源选路径）+ 从 config 删除；仅删 state 记录文件（D14）
       # 多名变参（至少一个，自动去重保序）；共用一把锁，逐个删除，每成功一个就落盘
       # 单个失败不中断其余；末尾汇总失败名单并非零退出（单名时错误原样抛出）
-ubix upgrade [name... | --all] [--force] [--dry-run] [--prune] [--wait] [--json]
+ubix upgrade [name... | --all] [--force] [--dry-run] [--prune] [--node-lts] [--wait] [--json]
       # 统一收敛/升级/报告/清孤儿：装缺失、升到最新、收敛 pin、（--prune）清孤儿
       # 多名变参；无 name 且无 --all → 报错；pin tag/version 默认收敛后跳过（--force 才重装，D11）
       # --dry-run：只读报告 installed vs latest + 动作（= 旧 outdated，查询见 §7.1），不写不装
       # --prune：清 scope 内孤儿（state 有、config 无，§8.3）
+      # --node-lts（默认关）：先 `fnm install --lts`，与当前 fnm default 不同才 `fnm default <ver>`，再走 LTS 跃迁重装 scope 内 npm 工具（§5.4）；LTS 未变则不做任何事；--dry-run 下只提示不执行
+      #   会改变 fnm default node：写死旧 node 路径的 systemd unit 等需同步更新
 ubix list [--json]              # 已声明工具：名称 / spec / 已装版本
 ubix info <name>                # 来源、asset/module、路径、参数
 ubix edit                       # 打开 config.toml
