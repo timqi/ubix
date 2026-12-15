@@ -223,7 +223,7 @@ pub fn env_supported(supported_envs: &[String], goos: &str, goarch: &str) -> boo
 /// Pick the matching platform override with **specificity-first** priority
 /// (plan §7): `goos+goarch` > `goos`-only > (goarch-only) > unconstrained;
 /// list order only as a tiebreaker within the same specificity.
-fn pick_override<'a>(
+pub(super) fn pick_override<'a>(
     overrides: &'a [PlatformOverride],
     goos: &str,
     goarch: &str,

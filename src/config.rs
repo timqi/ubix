@@ -188,6 +188,9 @@ pub struct ToolConfig {
     /// Alternate URL template used on Linux+musl (glibc uses the primary `url`).
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub url_musl: Option<String>,
+    /// Alternate URL template used on macOS (e.g. aws-cli's `.pkg` installer).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub url_darwin: Option<String>,
     /// Where to discover `{version}` when not pinned, e.g. `github:owner/repo`.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub version_source: Option<String>,

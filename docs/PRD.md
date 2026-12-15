@@ -185,6 +185,7 @@ spec = "go:example.com/cmd/gotool@latest"
 | `extras`/`with` | pypi | uv tool extras / `--with` 额外包 |
 | `features`/`locked` | cargo | cargo 特性 / `--locked` |
 | `url_musl` | template | Linux musl 上的替代 URL 模板（§5.7） |
+| `url_darwin` | template | macOS 上的替代 URL 模板（如 aws-cli 的 `.pkg`，§5.7） |
 | `version_source` | template | 版本发现来源，如 `github:owner/repo`（最新 release）/ `github_tag:owner/repo`（最新 tag）（§5.7） |
 | `arch_replace`/`os_replace` | template | 运行时 arch/os token → URL token 映射（如 `amd64→x64`） |
 | `keep_tree` | url | 保留归档内该目录（如 `aws/dist`，`.`=整个归档）于 `<data_dir>/trees/<name>/`，`exe`/`exes`（相对该目录）以 symlink 暴露到 `install_dir`（§5.7） |
@@ -298,7 +299,8 @@ darwin-arm64 = "codex-aarch64-apple-darwin.zst"
 - **`keep_tree`**：二进制依赖同目录运行时文件（如 AWS CLI 的 `libpython*.so`）时，整个目录解压到 `trees/<name>/<version>-<id>`，`install_dir` 中替换 symlink（失败则回滚已切换的链接、恢复被替换的普通文件并删除新树），之后只保留新树和上一代树（供仍在运行的旧进程使用）；任一步失败旧安装不受影响。tool 名必须是单一路径组件。remove 删 symlink 及 `trees/<name>`；去掉 `keep_tree` 或换源时，state 保存后删除旧树及不再追踪的指向旧树的链接。`github_tag:` 前 100 个标签中没有稳定版本号时报错。`keep_tree` 永不由 aqua 转换生成。
 - **`keep_tree_auto`**：aqua 导入的 tar/zip 包写入 `keep_tree_auto = true`（`exe`/`exes` 仍为文件名），手写 url 配置不设则照旧只复制。解压后仅做静态检查（不运行程序、不调 `ldd`），任一信号即保留：入口是软链接（须解析到归档内）、存在共享库（`*.so`/`*.so.N`/`*.dylib`/`*.dll`）、存在 `lib`/`lib64`/`libexec`/`_internal` 目录。保留根为入口所在目录、软链接目标目录、共享库所在目录及运行时目录父目录的最深公共祖先（AWS CLI → `aws/dist`；`pkg/bin/tool`+`pkg/lib/` → `pkg`），再逐跳扩大到覆盖根内每个软链接在归档内的目标（指向归档外的不扩大）；之后与 `keep_tree` 同一发布/生命周期，入口须在保留目录内解析为文件（先于 chmod 检查）才发布链接。无信号（独立二进制 + README/LICENSE/补全/man）→ 照旧复制。入口与普通复制同一规则：按路径排序取第一个以 `exe` 结尾的条目。检测局限见 `docs/KNOWN_LIMITATIONS.md`。缺该标记的旧导入配置行为不变（已显式 `keep_tree` 的 aws-cli 无需重导）。
 - **libc 变体**：Linux musl 上若设了 `url_musl` 用之，否则用 `url`（复用平台 libc 探测）。
-- **格式**：按渲染后 URL 扩展名走 §5.2 的解压/提取；无扩展（如 `/claude`）→ 裸二进制。支持 `exe`/`exes`/`rename`。
+- **macOS 变体**：macOS 上若设了 `url_darwin` 用之（优先于 `url_musl`）。aqua 转换：按 amd64/arm64 分别算出 darwin override（`url`/`format`/`replacements`）下实际下载的 URL，与基础 URL 不同则写入 `url_darwin`（两架构一致写字面量，否则需能用共享 `arch_replace` 的 `{arch}` 表达），`{{.Format}}` 按该分支的 `format` 代入；只看 `supported_envs` 内且非 `no_asset` 的 darwin 架构（都不支持则不写）。表达不了（各架构 URL/os token 不同、命令名不同、override 改 `type`、dmg 等无法解包的格式——声明的或 URL 后缀）→ 退回手动提示，而非让 macOS 用 Linux URL。
+- **格式**：按渲染后 URL 扩展名走 §5.2 的解压/提取；无扩展（如 `/claude`）→ 裸二进制。`.pkg` 仅在 macOS 上用 `pkgutil --expand-full` 展开（不运行安装脚本、不需提权，布局即 aqua `files[].src` 所指的 `<组件>.pkg/Payload/…`），其他系统明确报错。支持 `exe`/`exes`/`rename`。
 - **state**：`source="http"`，记 resolved 版本、渲染后的 asset 名、sha256、locator(模板)。
 - **latest 查询（`upgrade --dry-run`/升级决策）**：设了 `version_source` → 查其最新对比已装；否则 `n/a`。
 - **升级**：重解析版本后重装（pin `tag` 时按 §8.4 跳过）。

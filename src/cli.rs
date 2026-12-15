@@ -154,6 +154,9 @@ pub struct AddArgs {
     /// (template source) alternate URL template used on Linux+musl.
     #[arg(long)]
     pub url_musl: Option<String>,
+    /// (template source) alternate URL template used on macOS.
+    #[arg(long)]
+    pub url_darwin: Option<String>,
     /// (template source) where to discover the version, e.g. github:owner/repo
     /// (latest release) or github_tag:owner/repo (latest tag).
     #[arg(long)]
@@ -330,7 +333,7 @@ impl App {
             // aqua synthesizes matching/exe/rename/version-source/etc. FROM the
             // registry, so per-tool shaping flags would be silently dropped.
             // Reject them explicitly (only --name/--force/--wait apply here).
-            let ignored: [(&str, bool); 11] = [
+            let ignored: [(&str, bool); 12] = [
                 ("--matching", args.matching.is_some()),
                 ("--exe", args.exe.is_some()),
                 ("--exes", args.exes.is_some()),
@@ -339,6 +342,7 @@ impl App {
                 ("--version", args.version.is_some()),
                 ("--rename", args.rename.is_some()),
                 ("--url-musl", args.url_musl.is_some()),
+                ("--url-darwin", args.url_darwin.is_some()),
                 ("--version-source", args.version_source.is_some()),
                 ("--arch-replace", !args.arch_replace.is_empty()),
                 ("--os-replace", !args.os_replace.is_empty()),
@@ -369,6 +373,7 @@ impl App {
         tool.rename = args.rename;
         // http-source fields.
         tool.url_musl = args.url_musl;
+        tool.url_darwin = args.url_darwin;
         tool.version_source = args.version_source;
         if !args.arch_replace.is_empty() {
             tool.arch_replace = Some(parse_kv_pairs(&args.arch_replace)?);

@@ -133,16 +133,17 @@ pub fn install(
         match mode {
             TreeMode::Explicit(keep) => {
                 let paths = install_tree_from_bytes(
-                    &url, &bytes, keep, &links, install_dir, &dir, &installed_version,
+                    runner, &url, &bytes, keep, &links, install_dir, &dir, &installed_version,
                 )?;
                 (paths, Some(dir))
             }
             TreeMode::Auto => install_auto_from_bytes(
-                &url, &bytes, tool, &links, install_dir, &dir, &installed_version, default_name,
+                runner, &url, &bytes, tool, &links, install_dir, &dir, &installed_version, default_name,
             )?,
         }
     } else {
         let paths = install_from_bytes(
+            runner,
             &url,
             &bytes,
             install_dir,
@@ -210,10 +211,13 @@ fn tree_plan<'a>(tool: &'a ToolConfig, trees_root: &Path, default_name: &str) ->
 }
 
 /// Shared download-payload installer used by the `url` and `http` sources:
-/// extract `bytes` (named by `name_hint`, e.g. the URL, for format detection),
-/// select the wanted exe/exes, chmod +x, and atomically install into
-/// `install_dir`. Returns the installed paths.
+/// extract `bytes` (named by `name_hint`, e.g. the URL, for format detection;
+/// a `.pkg` is expanded by `pkgutil` via `runner`), select the wanted
+/// exe/exes, chmod +x, and atomically install into `install_dir`. Returns the
+/// installed paths.
+#[allow(clippy::too_many_arguments)]
 pub fn install_from_bytes(
+    runner: &dyn CommandRunner,
     name_hint: &str,
     bytes: &[u8],
     install_dir: &Path,
@@ -228,7 +232,7 @@ pub fn install_from_bytes(
         .prefix("ubix-dl-")
         .tempdir()
         .context("creating staging tempdir")?;
-    let extracted = archive::extract_all(name_hint, bytes, staging.path())?;
+    let extracted = archive::extract_all(runner, crate::platform::goos(), name_hint, bytes, staging.path())?;
     copy_selected(&extracted, install_dir, exe, exes, rename, default_name)
 }
 
@@ -301,7 +305,9 @@ fn tree_links(tool: &ToolConfig, default_name: &str) -> Result<Vec<(PathBuf, Str
 /// `keep_tree` installer: extract `bytes` into a staging dir inside `tree_dir`,
 /// check the kept directory `keep` exists, then [`publish_tree`] it. Returns
 /// the links.
+#[allow(clippy::too_many_arguments)]
 fn install_tree_from_bytes(
+    runner: &dyn CommandRunner,
     name_hint: &str,
     bytes: &[u8],
     keep: &str,
@@ -311,7 +317,7 @@ fn install_tree_from_bytes(
     version: &str,
 ) -> Result<Vec<PathBuf>> {
     let keep_rel = safe_relative(keep, "keep_tree")?;
-    let (staging, unpacked) = stage_archive(name_hint, bytes, tree_dir)?;
+    let (staging, unpacked) = stage_archive(runner, name_hint, bytes, tree_dir)?;
     let kept = unpacked.join(&keep_rel);
     if !kept.is_dir() {
         bail!("`keep_tree` directory `{keep}` not found in the downloaded archive");
@@ -328,6 +334,7 @@ fn install_tree_from_bytes(
 /// parallel installs) is removed afterwards.
 #[allow(clippy::too_many_arguments)]
 fn install_auto_from_bytes(
+    runner: &dyn CommandRunner,
     name_hint: &str,
     bytes: &[u8],
     tool: &ToolConfig,
@@ -338,7 +345,7 @@ fn install_auto_from_bytes(
     default_name: &str,
 ) -> Result<(Vec<PathBuf>, Option<PathBuf>)> {
     let result = (|| {
-        let (staging, unpacked) = stage_archive(name_hint, bytes, tree_dir)?;
+        let (staging, unpacked) = stage_archive(runner, name_hint, bytes, tree_dir)?;
         let entries = walk_tree(&unpacked)?;
         let Some(found) = detect_tree(&unpacked, &entries, wanted)? else {
             let files: Vec<PathBuf> = entries
@@ -375,6 +382,7 @@ fn install_auto_from_bytes(
 /// filesystem as the final tree, so publishing it is a rename). Returns the
 /// staging guard and the unpack dir within it.
 fn stage_archive(
+    runner: &dyn CommandRunner,
     name_hint: &str,
     bytes: &[u8],
     tree_dir: &Path,
@@ -386,7 +394,7 @@ fn stage_archive(
         .tempdir_in(tree_dir)
         .with_context(|| format!("creating staging dir in {}", tree_dir.display()))?;
     let unpacked = staging.path().join("unpack");
-    archive::extract_into(name_hint, bytes, &unpacked)?;
+    archive::extract_with(runner, crate::platform::goos(), name_hint, bytes, &unpacked)?;
     Ok((staging, unpacked))
 }
 
@@ -1030,6 +1038,7 @@ mod tests {
     fn install_from_bytes_rejects_rename_with_exes() {
         let dir = tempfile::tempdir().unwrap();
         let err = install_from_bytes(
+            &crate::runner::MockRunner::new(),
             "x.tar.gz",
             b"not-used-before-guard",
             dir.path(),
@@ -1456,6 +1465,54 @@ mod tests {
         assert!(!tree.join("install").exists(), "the installer beside dist is not kept");
         assert_eq!(std::fs::read_link(env.bin.join("aws")).unwrap(), tree.join("aws"));
         assert_eq!(std::fs::read(env.bin.join("aws")).unwrap(), b"aws-v2");
+    }
+
+    #[test]
+    fn auto_keeps_aws_cli_payload_from_expanded_macos_pkg() {
+        use crate::http::MockHttp;
+        // What `pkgutil --expand-full AWSCLIV2-<v>.pkg` produces (checked
+        // against 2.44.0's payload), re-packed as a tar.gz since pkgutil only
+        // runs on macOS: the runtime dir is kept, the installer metadata and
+        // the never-run postinstall script are not.
+        let url = "https://example.com/expanded-pkg.tar.gz";
+        let http = MockHttp::new().with_bytes(
+            url,
+            targz(&[
+                ("Distribution", b"xml"),
+                ("Resources/LICENSE.txt", b"l"),
+                ("aws-cli.pkg/Bom", b"bom"),
+                ("aws-cli.pkg/PackageInfo", b"xml"),
+                ("aws-cli.pkg/Scripts/postinstall", b"#!/usr/bin/env bash"),
+                ("aws-cli.pkg/Payload/aws-cli/aws", b"aws-mac"),
+                ("aws-cli.pkg/Payload/aws-cli/aws_completer", b"completer"),
+                ("aws-cli.pkg/Payload/aws-cli/Python", b"runtime"),
+                ("aws-cli.pkg/Payload/aws-cli/libssl.3.dylib", b"ssl"),
+                ("aws-cli.pkg/Payload/aws-cli/awscli/data/ac.index", b"index"),
+            ]),
+        );
+        let env = env();
+        let out = install_aws(&env, &auto_tool(url, &["aws", "aws_completer"]), &http).unwrap();
+        assert_eq!(out.install_paths, vec![env.bin.join("aws"), env.bin.join("aws_completer")]);
+        let tree = only_tree(&env);
+        assert!(tree.join("Python").is_file());
+        assert!(tree.join("awscli/data/ac.index").is_file());
+        assert_eq!(std::fs::read_link(env.bin.join("aws")).unwrap(), tree.join("aws"));
+        assert_eq!(std::fs::read(env.bin.join("aws")).unwrap(), b"aws-mac");
+    }
+
+    #[test]
+    fn auto_tree_for_pkg_off_macos_fails_before_installing() {
+        use crate::http::MockHttp;
+        if crate::platform::goos() == "darwin" {
+            return; // pkgutil would run for real
+        }
+        let url = "https://awscli.amazonaws.com/AWSCLIV2-2.44.0.pkg";
+        let http = MockHttp::new().with_bytes(url, b"xar!".to_vec());
+        let env = env();
+        let err = install_aws(&env, &auto_tool(url, &["aws", "aws_completer"]), &http).unwrap_err();
+        assert!(format!("{err:#}").contains("only be expanded on macOS"), "{err:#}");
+        assert!(!env.bin.exists() || entries(&env.bin).is_empty());
+        assert!(!env.trees.exists(), "the tool's empty tree dir is removed");
     }
 
     #[test]

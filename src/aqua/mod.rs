@@ -137,6 +137,9 @@ pub fn generate_snippet(name: &str, tool: &ToolConfig) -> String {
     if let Some(m) = &tool.url_musl {
         out.push_str(&format!("url_musl = \"{m}\"\n"));
     }
+    if let Some(d) = &tool.url_darwin {
+        out.push_str(&format!("url_darwin = \"{d}\"\n"));
+    }
     if let Some(k) = &tool.keep_tree {
         out.push_str(&format!("keep_tree = \"{k}\"\n"));
     }
@@ -295,6 +298,8 @@ packages:
         assert_eq!(tool.keep_tree, None);
         assert_eq!(tool.keep_tree_auto, Some(true));
         assert_eq!(tool.version_source.as_deref(), Some("github_tag:aws/aws-cli"));
+        // macOS gets the registry's darwin override (the universal .pkg).
+        assert_eq!(tool.url_darwin.as_deref(), Some("https://awscli.amazonaws.com/AWSCLIV2-{tag}.pkg"));
         let snippet = generate_snippet(&name, &tool);
         let cfg: crate::config::Config = toml::from_str(&snippet).unwrap();
         assert_eq!(cfg.tools["aws-cli"], tool, "{snippet}");
@@ -330,6 +335,7 @@ packages:
         tool.exe = Some("claude".into());
         tool.version_source = Some("github:anthropics/claude-code".into());
         tool.url_musl = Some("https://h/{version}/{os}-{arch}-musl/claude".into());
+        tool.url_darwin = Some("https://h/{version}/mac.pkg".into());
         tool.arch_replace = Some([("amd64".to_string(), "x64".to_string())].into_iter().collect());
         let snippet = generate_snippet("claude", &tool);
         // Scalars appear before the `[tools.claude.arch_replace]` table header so
@@ -337,10 +343,12 @@ packages:
         let vs_at = snippet.find("version_source =").unwrap();
         let musl_at = snippet.find("url_musl =").unwrap();
         let table_at = snippet.find("[tools.claude.arch_replace]").unwrap();
-        assert!(vs_at < table_at && musl_at < table_at, "{snippet}");
+        let darwin_at = snippet.find("url_darwin =").unwrap();
+        assert!(vs_at < table_at && musl_at < table_at && darwin_at < table_at, "{snippet}");
         assert!(snippet.contains("amd64 = \"x64\""), "{snippet}");
         // Round-trips as valid TOML under a config document.
         let cfg: crate::config::Config = toml::from_str(&snippet).unwrap();
         assert_eq!(cfg.tools["claude"].version_source.as_deref(), Some("github:anthropics/claude-code"));
+        assert_eq!(cfg.tools["claude"].url_darwin.as_deref(), Some("https://h/{version}/mac.pkg"));
     }
 }

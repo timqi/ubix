@@ -26,8 +26,14 @@ const ARCH_TOKENS: &[&str] = &[
 /// renders as-is; otherwise it stays `{version}` (unchanged releases behavior).
 /// Unknown `{{…}}` are left untouched so the hint still shows the user what
 /// needs hand-editing.
-fn to_ubix_template(s: &str, raw_tag: bool) -> String {
+fn to_ubix_template(s: &str, raw_tag: bool, format: Option<&str>) -> String {
     let version = if raw_tag { "{tag}" } else { "{version}" };
+    // `{{.Format}}` is fixed per platform branch, so it is substituted here
+    // (aws-cli's darwin `AWSCLIV2-{{.Version}}.{{.Format}}` → `.pkg`).
+    let s = match format {
+        Some(f) => s.replace("{{.Format}}", f),
+        None => s.to_string(),
+    };
     s.replace("{{trimV .Version}}", "{version}")
         .replace("{{.Version}}", version)
         .replace("{{.OS}}", "{os}")
@@ -45,6 +51,11 @@ fn uses_github_tag(pkg: &Package) -> bool {
 struct HttpFields {
     url: Option<String>,
     url_musl: Option<String>,
+    /// The macOS URL when a darwin platform override replaces the base URL.
+    url_darwin: Option<String>,
+    /// A darwin override the `url:` source can't express ([`darwin_url`]):
+    /// auto-synth bails to the hint rather than handing macOS a wrong URL.
+    darwin_unsupported: bool,
     files: Vec<String>,
     /// True when some `files[].src` basename differs from its `name` — that needs
     /// a `rename` the `url:` synth can't express, so auto-synth bails to the hint.
@@ -89,12 +100,120 @@ fn drop_aliases(entries: Vec<FileEntry>) -> Vec<FileEntry> {
 
 /// Find a musl download URL among platform overrides (an override whose `url`
 /// mentions `musl`). Returns the ubix-templated form.
-fn musl_url(overrides: &[PlatformOverride], raw_tag: bool) -> Option<String> {
+fn musl_url(overrides: &[PlatformOverride], raw_tag: bool, format: Option<&str>) -> Option<String> {
     overrides
         .iter()
-        .filter_map(|o| o.url.as_deref())
-        .find(|u| u.contains("musl"))
-        .map(|u| to_ubix_template(u, raw_tag))
+        .filter(|o| o.goos.as_deref() != Some("darwin"))
+        .find_map(|o| {
+            let u = o.url.as_deref().filter(|u| u.contains("musl"))?;
+            Some(to_ubix_template(u, raw_tag, o.format.as_deref().or(format)))
+        })
+}
+
+/// aqua `format`s the `url` source can unpack on macOS (`dmg`, `sit`, … can't).
+const DARWIN_FORMATS: &[&str] = &["raw", "tar.gz", "tgz", "tar.xz", "txz", "tar", "zip", "gz", "pkg"];
+
+/// Download suffixes of packages the `url` source can't unpack, which it would
+/// otherwise take for a bare binary ([`crate::archive::ArchiveFormat::Raw`]) —
+/// caught on the rendered URL when the override declares no `format`.
+const UNPACKABLE_SUFFIXES: &[&str] = &[".dmg", ".sit", ".7z", ".rar", ".msi", ".exe", ".xz", ".bz2", ".zst", ".deb", ".rpm"];
+
+/// Whether darwin's download is a package the `url` source can't unpack: an
+/// unsupported declared `format`, or else an [`UNPACKABLE_SUFFIXES`] URL.
+fn darwin_unpackable(url: &str, format: Option<&str>) -> bool {
+    if let Some(f) = format {
+        return !DARWIN_FORMATS.contains(&f);
+    }
+    let path = url.split(['?', '#']).next().unwrap_or(url).to_ascii_lowercase();
+    crate::archive::ArchiveFormat::detect(&path) == crate::archive::ArchiveFormat::Raw
+        && UNPACKABLE_SUFFIXES.iter().any(|s| path.ends_with(s))
+}
+
+/// The `url_darwin` template for what aqua downloads on darwin: per arch, the
+/// platform override aqua picks (specificity-first, as for `github:`
+/// synthesis) applied over the base `url`/`format`/`replacements`, rendered
+/// with literal os/arch tokens and compared to what the base URL renders there.
+/// Only the darwin arches aqua serves count: one outside `supported_envs`, or
+/// whose override is `no_asset`, says nothing about the macOS download (a
+/// Linux-only package's `goarch: arm64` override isn't darwin's).
+///
+/// `Ok(None)`: darwin downloads exactly what the base renders (no override, or
+/// one changing only `files[].src`), or aqua serves no darwin arch at all (the
+/// base URL stays, as before). `Ok(Some(t))`: `t` renders the darwin URL for
+/// the served arches — literal when they share it (aws-cli's universal `.pkg`),
+/// else with `{arch}` under the shared `arch_replace`. `Err(())`: no single
+/// template does (per-arch URLs/os tokens, e.g. cockroach), a command name
+/// differs, the override switches to another package `type`, or the download
+/// can't be unpacked here (blender's `dmg`, declared or by URL suffix) — the
+/// caller then falls back to the manual hint instead of handing macOS a wrong
+/// URL.
+fn darwin_url(
+    overrides: &[PlatformOverride],
+    base: Option<&str>,
+    base_format: Option<&str>,
+    base_repl: &BTreeMap<String, String>,
+    supported_envs: &[String],
+    names: &[String],
+    raw_tag: bool,
+) -> Result<Option<String>, ()> {
+    let Some(base) = base else {
+        return Ok(None);
+    };
+    let token = |repl: &BTreeMap<String, String>, k: &str| repl.get(k).cloned().unwrap_or_else(|| k.to_string());
+    let mut served = Vec::new(); // (arch, ubix template with `{os}` made literal, concrete URL)
+    let mut differs = false;
+    for arch in ["amd64", "arm64"] {
+        if !super::resolve::env_supported(supported_envs, "darwin", arch) {
+            continue;
+        }
+        let ov = super::resolve::pick_override(overrides, "darwin", arch);
+        if ov.is_some_and(|o| o.no_asset) {
+            continue;
+        }
+        if ov.and_then(|o| o.type_.as_deref()).is_some_and(|t| t != "http") {
+            return Err(());
+        }
+        if let Some(files) = ov.and_then(|o| o.files.as_ref()) {
+            let entries = drop_aliases(files.clone());
+            let ov_names: Vec<&String> = entries.iter().filter_map(|f| f.name.as_ref()).collect();
+            if entries.iter().any(file_needs_rename) || !ov_names.iter().copied().eq(names) {
+                return Err(());
+            }
+        }
+        let mut repl = base_repl.clone();
+        repl.extend(ov.and_then(|o| o.replacements.clone()).unwrap_or_default());
+        let url = ov.and_then(|o| o.url.as_deref()).unwrap_or(base);
+        let format = ov.and_then(|o| o.format.as_deref()).or(base_format);
+        let template = to_ubix_template(url, raw_tag, format).replace("{os}", &token(&repl, "darwin"));
+        let concrete = template.replace("{arch}", &token(&repl, arch));
+        let base_concrete = to_ubix_template(base, raw_tag, base_format)
+            .replace("{os}", &token(base_repl, "darwin"))
+            .replace("{arch}", &token(base_repl, arch));
+        if concrete != base_concrete {
+            differs = true;
+            if darwin_unpackable(&concrete, format) {
+                return Err(());
+            }
+        }
+        served.push((arch, template, concrete));
+    }
+    if !differs {
+        return Ok(None);
+    }
+    if served.len() > 1 && served.iter().all(|(_, _, concrete)| *concrete == served[0].2) {
+        return Ok(Some(served[0].2.clone()));
+    }
+    // One `{arch}` template rendered by the shared arch_replace for every
+    // served arch; a lone served arch with no such template gets its literal.
+    let template = &served[0].1;
+    let shared = served
+        .iter()
+        .all(|(arch, _, concrete)| template.replace("{arch}", &token(base_repl, arch)) == *concrete);
+    match (shared, served.as_slice()) {
+        (true, _) => Ok(Some(template.clone())),
+        (false, [(_, _, concrete)]) => Ok(Some(concrete.clone())),
+        _ => Err(()),
+    }
 }
 
 /// Whether the download URL is a tar/zip archive, whose layout the `url`
@@ -111,9 +230,11 @@ fn is_tree_archive(url: &str) -> bool {
 fn extract(pkg: &Package) -> HttpFields {
     // Start from the base package.
     let mut url = pkg.url.clone();
+    let mut format = pkg.format.clone();
     let mut files = pkg.files.clone();
     let mut replacements = pkg.replacements.clone().unwrap_or_default();
     let mut overrides = pkg.overrides.clone();
+    let mut supported_envs = pkg.supported_envs.clone().unwrap_or_default();
 
     // Choose the branch that carries the templated URL.
     let branch = pkg
@@ -124,6 +245,9 @@ fn extract(pkg: &Package) -> HttpFields {
     if let Some(vo) = branch {
         if vo.url.is_some() {
             url = vo.url.clone();
+        }
+        if vo.format.is_some() {
+            format = vo.format.clone();
         }
         if vo.files.is_some() {
             files = vo.files.clone();
@@ -136,7 +260,24 @@ fn extract(pkg: &Package) -> HttpFields {
         if !vo.overrides.is_empty() {
             overrides = vo.overrides.clone();
         }
+        if let Some(se) = &vo.supported_envs {
+            supported_envs = se.clone();
+        }
     }
+
+    // Drop alias entries first so they aren't misread as renames (which would
+    // needlessly degrade `synth_url_config` to the manual hint) and don't end
+    // up in `--exes` (where install would fail to find them in the asset).
+    let file_entries = drop_aliases(files.unwrap_or_default());
+    let needs_rename = file_entries.iter().any(file_needs_rename);
+    let raw_tag = uses_github_tag(pkg);
+    let format = format.as_deref();
+    let names: Vec<String> = file_entries.into_iter().filter_map(|f| f.name).collect();
+    let darwin = darwin_url(&overrides, url.as_deref(), format, &replacements, &supported_envs, &names, raw_tag);
+    let (url_darwin, darwin_unsupported) = match darwin {
+        Ok(u) => (u, false),
+        Err(()) => (None, true),
+    };
 
     let mut arch_replace = BTreeMap::new();
     let mut os_replace = BTreeMap::new();
@@ -148,17 +289,12 @@ fn extract(pkg: &Package) -> HttpFields {
         }
     }
 
-    // Drop alias entries first so they aren't misread as renames (which would
-    // needlessly degrade `synth_url_config` to the manual hint) and don't end
-    // up in `--exes` (where install would fail to find them in the asset).
-    let file_entries = drop_aliases(files.unwrap_or_default());
-    let needs_rename = file_entries.iter().any(file_needs_rename);
-    let raw_tag = uses_github_tag(pkg);
-
     HttpFields {
-        url: url.as_deref().map(|u| to_ubix_template(u, raw_tag)),
-        url_musl: musl_url(&overrides, raw_tag),
-        files: file_entries.into_iter().filter_map(|f| f.name).collect(),
+        url: url.as_deref().map(|u| to_ubix_template(u, raw_tag, format)),
+        url_musl: musl_url(&overrides, raw_tag, format),
+        url_darwin,
+        darwin_unsupported,
+        files: names,
         needs_rename,
         arch_replace,
         os_replace,
@@ -176,7 +312,8 @@ fn extract(pkg: &Package) -> HttpFields {
 /// * the URL is version-gated with no catch-all (`version_constraint: "true"`)
 ///   branch — [`extract`] doesn't evaluate constraints, so it might pick a stale
 ///   branch for the current latest version;
-/// * an asset member needs a `rename` the `url:` source can't express here.
+/// * an asset member needs a `rename` the `url:` source can't express here;
+/// * a darwin platform override can't be expressed as `url_darwin`.
 pub fn synth_url_config(
     pkg: &Package,
     owner: &str,
@@ -200,7 +337,7 @@ pub fn synth_url_config(
 
     let f = extract(pkg);
     let url = f.url?;
-    if f.needs_rename {
+    if f.needs_rename || f.darwin_unsupported {
         return None;
     }
 
@@ -216,11 +353,13 @@ pub fn synth_url_config(
     // (which would make an unused version-discovery network call).
     let templated = url.contains('{')
         || f.url_musl.is_some()
+        || f.url_darwin.is_some()
         || !f.arch_replace.is_empty()
         || !f.os_replace.is_empty();
 
     let mut tool = ToolConfig::from_spec(format!("url:{url}"));
-    tool.keep_tree_auto = is_tree_archive(&url).then_some(true);
+    let tree = is_tree_archive(&url) || f.url_darwin.as_deref().is_some_and(is_tree_archive);
+    tool.keep_tree_auto = tree.then_some(true);
     match f.files.as_slice() {
         [] => {}
         [one] => tool.exe = Some(one.clone()),
@@ -236,6 +375,7 @@ pub fn synth_url_config(
         tool.os_replace = Some(f.os_replace);
     }
     tool.url_musl = f.url_musl;
+    tool.url_darwin = f.url_darwin;
 
     Some((name, tool))
 }
@@ -305,10 +445,16 @@ pub fn http_hint(pkg: &Package, owner: &str, repo: &str) -> String {
     if let Some(m) = &f.url_musl {
         cmd.push_str(&format!("  --url-musl '{m}' \\\n"));
     }
+    if let Some(d) = &f.url_darwin {
+        cmd.push_str(&format!("  --url-darwin '{d}' \\\n"));
+    }
     // Drop the trailing ` \` continuation on the last line.
     let mut cmd = cmd.trim_end().trim_end_matches('\\').trim_end().to_string();
-    if is_tree_archive(&url) {
+    if is_tree_archive(&url) || f.url_darwin.as_deref().is_some_and(is_tree_archive) {
         cmd.push_str("\n# then `ubix edit`: set keep_tree_auto = true (keep a bundled runtime)");
+    }
+    if f.darwin_unsupported {
+        cmd.push_str("\n# macOS needs a download this command can't express (see the registry's darwin overrides)");
     }
 
     format!(
@@ -574,8 +720,159 @@ packages:
         assert_eq!(tool.exes, Some(vec!["aws".to_string(), "aws_completer".to_string()]));
         assert_eq!(tool.arch_replace.as_ref().unwrap()["amd64"], "x86_64");
         assert_eq!(tool.arch_replace.as_ref().unwrap()["arm64"], "aarch64");
+        // darwin override: one versioned universal .pkg for amd64 and arm64
+        // (`{{.Format}}` → `pkg`); the files' `src` differ, the names don't.
+        assert_eq!(tool.url_darwin.as_deref(), Some("https://awscli.amazonaws.com/AWSCLIV2-{tag}.pkg"));
         let hint = http_hint(&pkg, "aws", "aws-cli");
         assert!(hint.contains("keep_tree_auto = true"), "{hint}");
+        assert!(hint.contains("--url-darwin 'https://awscli.amazonaws.com/AWSCLIV2-{tag}.pkg'"), "{hint}");
+    }
+
+    /// An http package with a linux-style base URL plus `overrides`.
+    fn with_overrides(overrides: &str) -> Package {
+        parse(&format!(
+            "packages:\n  - type: http\n    repo_owner: o\n    repo_name: r\n    \
+             url: https://h/{{{{.Version}}}}/r-{{{{.OS}}}}-{{{{.Arch}}}}.tar.gz\n    \
+             files:\n      - name: r\n    overrides:\n{overrides}"
+        ))
+    }
+
+    #[test]
+    fn no_darwin_override_keeps_url_darwin_unset() {
+        let pkg = parse(CLAUDE);
+        let (_, tool) = synth_url_config(&pkg, "anthropics", "claude-code", None).unwrap();
+        assert_eq!(tool.url_darwin, None);
+        // A linux-only override doesn't touch darwin either.
+        let pkg = with_overrides("      - goos: linux\n        format: zip\n");
+        assert_eq!(synth_url_config(&pkg, "o", "r", None).unwrap().1.url_darwin, None);
+    }
+
+    #[test]
+    fn darwin_override_url_keeps_os_arch_tokens() {
+        let pkg = with_overrides("      - goos: darwin\n        url: https://h/{{.Version}}/r-mac-{{.Arch}}.zip\n");
+        let (_, tool) = synth_url_config(&pkg, "o", "r", None).unwrap();
+        assert_eq!(tool.spec, "url:https://h/{version}/r-{os}-{arch}.tar.gz");
+        assert_eq!(tool.url_darwin.as_deref(), Some("https://h/{version}/r-mac-{arch}.zip"));
+    }
+
+    #[test]
+    fn darwin_override_without_url_is_rendered_per_platform() {
+        let pkg = |base_fmt: &str, ov: &str| {
+            parse(&format!(
+                "packages:\n  - type: http\n    repo_owner: o\n    repo_name: r\n    \
+                 url: https://h/{{{{.Version}}}}/{{{{.OS}}}}/{{{{.Arch}}}}/r.{{{{.Format}}}}\n    \
+                 format: {base_fmt}\n    files:\n      - name: r\n    replacements:\n      darwin: macos\n    \
+                 overrides:\n{ov}"
+            ))
+        };
+        // orka: only `format` changes on darwin \u2192 the base URL with `.pkg`.
+        let p = pkg("tar.gz", "      - goos: darwin\n        format: pkg\n        files:\n          - name: r\n            src: r.pkg/Payload/r\n");
+        let (_, tool) = synth_url_config(&p, "o", "r", None).unwrap();
+        assert_eq!(tool.spec, "url:https://h/{version}/{os}/{arch}/r.tar.gz");
+        assert_eq!(tool.url_darwin.as_deref(), Some("https://h/{version}/macos/{arch}/r.pkg"));
+        // snaplet: darwin/arm64 downloads the x64 build \u2192 one literal URL.
+        let p = pkg("zip", "      - goos: darwin\n        goarch: arm64\n        replacements:\n          arm64: amd64\n");
+        let (_, tool) = synth_url_config(&p, "o", "r", None).unwrap();
+        assert_eq!(tool.url_darwin.as_deref(), Some("https://h/{version}/macos/amd64/r.zip"));
+        // herdr: only `files[].src` changes (same name) \u2192 the base URL as is.
+        let p = pkg("zip", "      - goos: darwin\n        files:\n          - name: r\n            src: R.app/Contents/MacOS/r\n");
+        let (_, tool) = synth_url_config(&p, "o", "r", None).unwrap();
+        assert_eq!(tool.url_darwin, None);
+    }
+
+    #[test]
+    fn inexpressible_darwin_override_falls_back_to_hint() {
+        let cases = [
+            // amd64 and arm64 download different URLs.
+            "      - goos: darwin\n        goarch: arm64\n        url: https://h/{{.Version}}/r-m1.zip\n",
+            // A different command name on macOS.
+            "      - goos: darwin\n        url: https://h/{{.Version}}/r.pkg\n        files:\n          - name: r2\n",
+            // Own replacements for a URL that renders os/arch tokens.
+            "      - goos: darwin\n        url: https://h/{{.Version}}/r-{{.Arch}}.zip\n        \
+             replacements:\n          amd64: x64\n",
+            // cockroach: a different os token per arch.
+            "      - goos: darwin\n        goarch: amd64\n        replacements:\n          darwin: darwin-10.9\n      \
+             - goos: darwin\n        goarch: arm64\n        replacements:\n          darwin: darwin-11.0\n",
+            // blender: a format the url source can't unpack (dmg).
+            "      - goos: darwin\n        format: dmg\n        url: https://h/{{.Version}}/r.{{.Format}}\n",
+            // The same, known only from the URL (no `format` declared).
+            "      - goos: darwin\n        url: https://h/{{.Version}}/R%20App.dmg?dl=1\n",
+            // macOS switches to another package type.
+            "      - goos: darwin\n        type: github_release\n        asset: r-mac.zip\n",
+        ];
+        for ov in cases {
+            let pkg = with_overrides(ov);
+            assert!(synth_url_config(&pkg, "o", "r", None).is_none(), "{ov}");
+            let hint = http_hint(&pkg, "o", "r");
+            assert!(hint.contains("macOS needs a download"), "{hint}");
+            assert!(!hint.contains("--url-darwin"), "{hint}");
+        }
+    }
+
+    /// [`with_overrides`] plus a `supported_envs` list.
+    fn with_envs(envs: &[&str], overrides: &str) -> Package {
+        let envs: String = envs.iter().map(|e| format!("      - {e}\n")).collect();
+        parse(&format!(
+            "packages:\n  - type: http\n    repo_owner: o\n    repo_name: r\n    \
+             url: https://h/{{{{.Version}}}}/r-{{{{.OS}}}}-{{{{.Arch}}}}.tar.gz\n    \
+             files:\n      - name: r\n    supported_envs:\n{envs}    overrides:\n{overrides}"
+        ))
+    }
+
+    #[test]
+    fn overrides_for_unserved_darwin_arches_are_ignored() {
+        // A Linux-only package's goarch-only override (per-arch URLs that would
+        // be inexpressible on darwin) says nothing about macOS: Linux keeps `--add`.
+        let arm = "      - goarch: arm64\n        url: https://h/{{.Version}}/r-aarch64.tar.gz\n";
+        let (_, tool) = synth_url_config(&with_envs(&["linux"], arm), "o", "r", None).unwrap();
+        assert_eq!(tool.spec, "url:https://h/{version}/r-{os}-{arch}.tar.gz");
+        assert_eq!(tool.url_darwin, None);
+        // Same with the version branch's own `supported_envs` (it replaces the base's).
+        let pkg = parse(
+            r#"
+packages:
+  - type: http
+    repo_owner: o
+    repo_name: r
+    supported_envs:
+      - darwin
+    version_constraint: "false"
+    version_overrides:
+      - version_constraint: "true"
+        url: https://h/{{.Version}}/r-{{.OS}}-{{.Arch}}.tar.gz
+        files:
+          - name: r
+        supported_envs:
+          - linux/amd64
+          - linux/arm64
+        overrides:
+          - goos: darwin
+            goarch: arm64
+            url: https://h/{{.Version}}/r-m1.zip
+"#,
+        );
+        assert_eq!(synth_url_config(&pkg, "o", "r", None).unwrap().1.url_darwin, None);
+        // Only darwin/arm64 is served (kunobi): its URL alone decides.
+        let mac = "      - goos: darwin\n        url: https://h/{{.Version}}/r_darwin_aarch64.app.tar.gz\n";
+        let (_, tool) = synth_url_config(&with_envs(&["linux/amd64", "darwin/arm64"], mac), "o", "r", None).unwrap();
+        assert_eq!(tool.url_darwin.as_deref(), Some("https://h/{version}/r_darwin_aarch64.app.tar.gz"));
+        // A served-arch override with an `{arch}` URL keeps the token, so an
+        // unserved Intel Mac renders its own (missing) asset instead of arm64's.
+        let mac = "      - goos: darwin\n        url: https://h/{{.Version}}/r-mac-{{.Arch}}.zip\n";
+        let (_, tool) = synth_url_config(&with_envs(&["linux", "darwin/arm64"], mac), "o", "r", None).unwrap();
+        assert_eq!(tool.url_darwin.as_deref(), Some("https://h/{version}/r-mac-{arch}.zip"));
+    }
+
+    #[test]
+    fn no_asset_darwin_override_is_not_a_download() {
+        // darwin has no asset at all: nothing to infer, the base URL stays as before.
+        let (_, tool) = synth_url_config(&with_overrides("      - goos: darwin\n        no_asset: true\n"), "o", "r", None).unwrap();
+        assert_eq!(tool.url_darwin, None);
+        // Only arm64 lacks one: amd64's override alone decides.
+        let ov = "      - goos: darwin\n        goarch: arm64\n        no_asset: true\n      \
+                  - goos: darwin\n        url: https://h/{{.Version}}/r-mac.zip\n";
+        let (_, tool) = synth_url_config(&with_overrides(ov), "o", "r", None).unwrap();
+        assert_eq!(tool.url_darwin.as_deref(), Some("https://h/{version}/r-mac.zip"));
     }
 
     #[test]

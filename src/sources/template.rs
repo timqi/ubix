@@ -145,15 +145,12 @@ fn strip_leading_v(s: &str) -> &str {
     s.strip_prefix('v').unwrap_or(s)
 }
 
-/// Choose the effective URL template for the running platform's libc: on
-/// Linux+musl use `url_musl` if set, else the primary template.
-pub fn select_template<'a>(
-    primary: &'a str,
-    url_musl: Option<&'a str>,
-    is_musl: bool,
-) -> &'a str {
-    match (is_musl, url_musl) {
-        (true, Some(m)) => m,
+/// Choose the effective URL template for the running platform: on macOS use
+/// `url_darwin` if set; on Linux+musl use `url_musl` if set; else the primary.
+pub fn select_template<'a>(tool: &'a ToolConfig, primary: &'a str, goos: &str, is_musl: bool) -> &'a str {
+    match (goos, tool.url_darwin.as_deref(), is_musl, tool.url_musl.as_deref()) {
+        ("darwin", Some(d), _, _) => d,
+        (_, _, true, Some(m)) => m,
         _ => primary,
     }
 }
@@ -168,7 +165,7 @@ pub fn render_url(
     goarch: &str,
     is_musl: bool,
 ) -> Result<String> {
-    let template = select_template(primary_template, tool.url_musl.as_deref(), is_musl);
+    let template = select_template(tool, primary_template, goos, is_musl);
     let os = apply_replace(goos, tool.os_replace.as_ref());
     let arch = apply_replace(goarch, tool.arch_replace.as_ref());
     render_template(template, tag, &os, &arch)
@@ -176,12 +173,13 @@ pub fn render_url(
 
 /// Whether a `url` tool needs the templated path: the URL carries a
 /// `{version}`/`{os}`/`{arch}` placeholder, or a template-only field is set
-/// (`version_source`, `url_musl`, `os_replace`/`arch_replace`). A plain fixed URL
+/// (`version_source`, `url_musl`/`url_darwin`, `os_replace`/`arch_replace`). A plain fixed URL
 /// (none of these) takes the direct-download path in `url.rs`.
 pub fn is_templated(locator: &str, tool: &ToolConfig) -> bool {
     locator.contains('{')
         || tool.version_source.is_some()
         || tool.url_musl.is_some()
+        || tool.url_darwin.is_some()
         || tool.os_replace.is_some()
         || tool.arch_replace.is_some()
 }
@@ -308,10 +306,40 @@ mod tests {
 
     #[test]
     fn select_template_prefers_musl_only_when_set_and_musl() {
-        assert_eq!(select_template("p", Some("m"), true), "m");
-        assert_eq!(select_template("p", Some("m"), false), "p");
+        let mut tool = ToolConfig::from_spec("url:p");
         // musl but no url_musl → fall back to primary (glibc).
-        assert_eq!(select_template("p", None, true), "p");
+        assert_eq!(select_template(&tool, "p", "linux", true), "p");
+        tool.url_musl = Some("m".into());
+        assert_eq!(select_template(&tool, "p", "linux", true), "m");
+        assert_eq!(select_template(&tool, "p", "linux", false), "p");
+    }
+
+    #[test]
+    fn select_template_uses_url_darwin_only_on_darwin() {
+        let mut tool = ToolConfig::from_spec("url:p");
+        assert_eq!(select_template(&tool, "p", "darwin", false), "p");
+        tool.url_darwin = Some("d".into());
+        tool.url_musl = Some("m".into());
+        assert_eq!(select_template(&tool, "p", "darwin", false), "d");
+        assert_eq!(select_template(&tool, "p", "linux", false), "p");
+        assert_eq!(select_template(&tool, "p", "linux", true), "m");
+    }
+
+    #[test]
+    fn aws_cli_darwin_renders_versioned_pkg_for_both_arches() {
+        let mut tool = ToolConfig::from_spec("url:https://awscli.amazonaws.com/awscli-exe-{os}-{arch}-{tag}.zip");
+        tool.url_darwin = Some("https://awscli.amazonaws.com/AWSCLIV2-{tag}.pkg".into());
+        tool.arch_replace = Some(BTreeMap::from([
+            ("amd64".to_string(), "x86_64".to_string()),
+            ("arm64".to_string(), "aarch64".to_string()),
+        ]));
+        let primary = "https://awscli.amazonaws.com/awscli-exe-{os}-{arch}-{tag}.zip";
+        for arch in ["amd64", "arm64"] {
+            let url = render_url(&tool, primary, "2.44.0", "darwin", arch, false).unwrap();
+            assert_eq!(url, "https://awscli.amazonaws.com/AWSCLIV2-2.44.0.pkg");
+        }
+        let linux = render_url(&tool, primary, "2.44.0", "linux", "arm64", false).unwrap();
+        assert_eq!(linux, "https://awscli.amazonaws.com/awscli-exe-linux-aarch64-2.44.0.zip");
     }
 
     #[test]

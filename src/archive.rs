@@ -4,10 +4,12 @@
 //! places ubix must extract on its own: a user-supplied `url:` archive and the
 //! official go tarball from go.dev/dl. Format is detected by filename suffix.
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
+
+use crate::runner::CommandRunner;
 
 /// Detected archive format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -18,6 +20,8 @@ pub enum ArchiveFormat {
     Tar,
     Zip,
     Gz,
+    /// macOS flat installer package, expanded by `pkgutil` ([`extract_with`]).
+    Pkg,
     /// Not an archive — a bare (possibly executable) file.
     Raw,
 }
@@ -41,13 +45,15 @@ impl ArchiveFormat {
             ArchiveFormat::Zip
         } else if lower.ends_with(".gz") {
             ArchiveFormat::Gz
+        } else if lower.ends_with(".pkg") {
+            ArchiveFormat::Pkg
         } else {
             ArchiveFormat::Raw
         }
     }
 
-    /// Whether this format unpacks to a directory tree (tar/zip), as opposed to
-    /// a single file (`Gz`/`Raw`).
+    /// Whether this format unpacks to a directory tree (tar/zip/pkg), as opposed
+    /// to a single file (`Gz`/`Raw`).
     pub fn holds_tree(self) -> bool {
         !matches!(self, ArchiveFormat::Gz | ArchiveFormat::Raw)
     }
@@ -60,8 +66,15 @@ impl ArchiveFormat {
 /// `dest_dir` MUST be a dedicated (typically empty) directory: the returned list
 /// is the full recursive contents of `dest_dir` after extraction. Callers that
 /// extract into an already-populated directory should use [`extract_into`].
-pub fn extract_all(name: &str, bytes: &[u8], dest_dir: &Path) -> Result<Vec<PathBuf>> {
-    extract_into(name, bytes, dest_dir)?;
+/// A `.pkg` is expanded as in [`extract_with`].
+pub fn extract_all(
+    runner: &dyn CommandRunner,
+    goos: &str,
+    name: &str,
+    bytes: &[u8],
+    dest_dir: &Path,
+) -> Result<Vec<PathBuf>> {
+    extract_with(runner, goos, name, bytes, dest_dir)?;
     collect_files(dest_dir)
 }
 
@@ -81,6 +94,7 @@ pub fn extract_into(name: &str, bytes: &[u8], dest_dir: &Path) -> Result<()> {
         }
         ArchiveFormat::Tar => untar(&mut &bytes[..], dest_dir),
         ArchiveFormat::Zip => unzip(bytes, dest_dir),
+        ArchiveFormat::Pkg => bail!("`{}`: a `.pkg` can only be expanded through `pkgutil`", basename(name)),
         ArchiveFormat::Gz => {
             // Single gzip-compressed file → the decompressed payload named after
             // the archive with `.gz` stripped.
@@ -103,6 +117,46 @@ pub fn extract_into(name: &str, bytes: &[u8], dest_dir: &Path) -> Result<()> {
             make_executable(&path)
         }
     }
+}
+
+/// [`extract_into`], except that a `.pkg` is expanded by macOS's
+/// `pkgutil --expand-full` through the `runner` seam — the layout aqua's
+/// `files[].src` assume (`<component>.pkg/Payload/…`). That only unpacks the
+/// archive: no installer script runs, nothing is written outside `dest_dir`,
+/// no elevation. On any other `goos` a `.pkg` fails clearly. `dest_dir` must
+/// be absent or empty (pkgutil creates it).
+pub fn extract_with(
+    runner: &dyn CommandRunner,
+    goos: &str,
+    name: &str,
+    bytes: &[u8],
+    dest_dir: &Path,
+) -> Result<()> {
+    if ArchiveFormat::detect(name) != ArchiveFormat::Pkg {
+        return extract_into(name, bytes, dest_dir);
+    }
+    let file = basename(name);
+    if goos != "darwin" {
+        bail!("`{file}` is a macOS installer package; it can only be expanded on macOS (pkgutil)");
+    }
+    if dest_dir.exists() {
+        std::fs::remove_dir(dest_dir)
+            .with_context(|| format!("clearing {} for pkgutil", dest_dir.display()))?;
+    }
+    let mut pkg = tempfile::Builder::new()
+        .prefix("ubix-pkg-")
+        .suffix(".pkg")
+        .tempfile()
+        .context("creating temp .pkg")?;
+    pkg.write_all(bytes)
+        .and_then(|_| pkg.flush())
+        .with_context(|| format!("writing {}", pkg.path().display()))?;
+    let (src, dest) = (pkg.path().to_string_lossy(), dest_dir.to_string_lossy());
+    let out = runner.run("pkgutil", &["--expand-full", &src, &dest], &[])?;
+    if !out.success() {
+        bail!("pkgutil --expand-full failed for `{file}`: {}", out.stderr.trim());
+    }
+    Ok(())
 }
 
 fn basename(name: &str) -> String {
@@ -213,6 +267,68 @@ mod tests {
             ArchiveFormat::TarGz
         );
         assert_eq!(ArchiveFormat::detect("plainbinary"), ArchiveFormat::Raw);
+        assert_eq!(ArchiveFormat::detect("https://h/AWSCLIV2-2.44.0.pkg"), ArchiveFormat::Pkg);
+        assert!(ArchiveFormat::Pkg.holds_tree());
+    }
+
+    #[test]
+    fn pkg_off_macos_fails_clearly_without_running_anything() {
+        let runner = crate::runner::MockRunner::new();
+        let dir = tempfile::tempdir().unwrap();
+        let err = extract_with(&runner, "linux", "https://h/AWSCLIV2-2.44.0.pkg", b"xar!", &dir.path().join("u"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("AWSCLIV2-2.44.0.pkg") && err.contains("only be expanded on macOS"), "{err}");
+        assert!(runner.calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn pkg_on_macos_runs_pkgutil_expand_full_into_dest() {
+        let runner = crate::runner::MockRunner::new();
+        let calls = runner.calls_handle();
+        let dir = tempfile::tempdir().unwrap();
+        // An empty dest (a staging tempdir) is cleared for pkgutil, which creates it.
+        let dest = dir.path().join("u");
+        std::fs::create_dir(&dest).unwrap();
+        // MockRunner has no canned response → its error surfaces after the call.
+        assert!(extract_with(&runner, "darwin", "AWSCLIV2-2.44.0.pkg", b"xar!", &dest).is_err());
+        let call = calls.borrow()[0].clone();
+        assert_eq!(call.program, "pkgutil");
+        assert_eq!(call.args[0], "--expand-full");
+        assert!(call.args[1].ends_with(".pkg"), "{:?}", call.args);
+        assert_eq!(call.args[2], dest.to_string_lossy());
+        assert!(!dest.exists());
+    }
+
+    #[test]
+    fn pkgutil_failure_reports_stderr() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("u");
+        // The temp .pkg path is random, so answer every call with a failure.
+        struct Failing;
+        impl CommandRunner for Failing {
+            fn run(&self, _: &str, _: &[&str], _: &[(&str, &str)]) -> Result<crate::runner::CommandOutput> {
+                Ok(crate::runner::CommandOutput { status: 1, stdout: String::new(), stderr: "Error: bad xar\n".into() })
+            }
+            fn run_in(
+                &self,
+                _: &str,
+                _: &[&str],
+                _: &[(&str, &str)],
+                _: &Path,
+                _: std::time::Duration,
+            ) -> Result<crate::runner::CommandOutput> {
+                unreachable!()
+            }
+            fn run_interactive(&self, _: &str, _: &[&str]) -> Result<i32> {
+                unreachable!()
+            }
+            fn which(&self, _: &str) -> bool {
+                true
+            }
+        }
+        let err = extract_with(&Failing, "darwin", "a.pkg", b"x", &dest).unwrap_err().to_string();
+        assert!(err.contains("pkgutil --expand-full failed for `a.pkg`: Error: bad xar"), "{err}");
     }
 
     #[test]
@@ -239,7 +355,7 @@ mod tests {
         }
 
         let dir = tempfile::tempdir().unwrap();
-        let files = extract_all("bundle.tar.gz", &gz, dir.path()).unwrap();
+        let files = extract_all(&crate::runner::MockRunner::new(), "linux", "bundle.tar.gz", &gz, dir.path()).unwrap();
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].file_name().unwrap(), "tool");
         assert_eq!(std::fs::read(&files[0]).unwrap(), b"#!/bin/sh\necho hi\n");
@@ -248,7 +364,7 @@ mod tests {
     #[test]
     fn extract_raw_binary() {
         let dir = tempfile::tempdir().unwrap();
-        let files = extract_all("rustup-init", b"ELF...", dir.path()).unwrap();
+        let files = extract_all(&crate::runner::MockRunner::new(), "linux", "rustup-init", b"ELF...", dir.path()).unwrap();
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].file_name().unwrap(), "rustup-init");
     }
@@ -263,7 +379,7 @@ mod tests {
             enc.finish().unwrap();
         }
         let dir = tempfile::tempdir().unwrap();
-        let files = extract_all("thing.gz", &gz, dir.path()).unwrap();
+        let files = extract_all(&crate::runner::MockRunner::new(), "linux", "thing.gz", &gz, dir.path()).unwrap();
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].file_name().unwrap(), "thing");
         assert_eq!(std::fs::read(&files[0]).unwrap(), b"payload");
