@@ -8,29 +8,17 @@ on:
 permissions:
   contents: write
 
+env:
+  VERSION: ${{ github.ref_name }}
+  # Source of truth for the binary's own version: shallow CI checkouts may
+  # lack the tag object for `git describe`, so stamp it from the tag name.
+  UBIX_VERSION_OVERRIDE: ${{ github.ref_name }}
+
 jobs:
-  build:
-    strategy:
-      matrix:
-        include:
-          - target: aarch64-apple-darwin
-            os: macos-latest
-            artifact: ubix-darwin-arm64
-          - target: x86_64-unknown-linux-musl
-            os: ubuntu-latest
-            artifact: ubix-linux-amd64
-          # Built natively on a GitHub-hosted ARM runner (no cross toolchain).
-          - target: aarch64-unknown-linux-musl
-            os: ubuntu-24.04-arm
-            artifact: ubix-linux-arm64
-
-    env:
-      VERSION: ${{ github.ref_name }}
-      # Source of truth for the binary's own version: shallow CI checkouts may
-      # lack the tag object for `git describe`, so stamp it from the tag name.
-      UBIX_VERSION_OVERRIDE: ${{ github.ref_name }}
-
-    runs-on: ${{ matrix.os }}
+  # Both Linux targets cross-compiled on one amd64 runner: zig is the C
+  # compiler/linker for the musl targets (ring, zstd, bzip2, lzma C code).
+  build-linux:
+    runs-on: ubuntu-latest
 
     steps:
       - uses: actions/checkout@v4
@@ -38,35 +26,65 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
 
-      # Covers every Linux entry (amd64 + arm64); keying on a single `os` value
-      # would silently skip musl-gcc on the other one.
-      - name: Install musl tools (Linux)
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y musl-tools
-
-      - name: Build
-        run: cargo build --release --locked --target ${{ matrix.target }}
-
-      - name: Package binary
+      # Pinned PyPI wheels in a venv: cargo-zigbuild finds zig via the venv's
+      # `python3 -m ziglang` once the venv's bin/ is first on PATH. Hashes are
+      # the manylinux x86_64 wheels; ziglang is cargo-zigbuild's only dependency.
+      - name: Install Zig and cargo-zigbuild
         run: |
-          chmod +x target/${{ matrix.target }}/release/ubix
-          tar czf ${{ matrix.artifact }}-${{ env.VERSION }}.tar.gz -C target/${{ matrix.target }}/release ubix
+          python3 -m venv "$RUNNER_TEMP/zigbuild"
+          "$RUNNER_TEMP/zigbuild/bin/pip" install --quiet --require-hashes --only-binary :all: -r /dev/stdin <<'EOF'
+          ziglang==0.17.1 --hash=sha256:ea6cc5d87b033cf0aedfbc8f9549a908cae6c50ac31f1698188fa48a74524b54
+          cargo-zigbuild==0.25.0 --hash=sha256:5237d7b8fe9c378762ad2d5bbcbaae02d51208f83fdd97f6373a32d0b69d22c6
+          EOF
+          echo "$RUNNER_TEMP/zigbuild/bin" >> "$GITHUB_PATH"
+
+      - name: Build and package
+        run: |
+          cargo zigbuild --release --locked --target x86_64-unknown-linux-musl
+          cargo zigbuild --release --locked --target aarch64-unknown-linux-musl
+          tar czf "ubix-linux-amd64-$VERSION.tar.gz" -C target/x86_64-unknown-linux-musl/release ubix
+          tar czf "ubix-linux-arm64-$VERSION.tar.gz" -C target/aarch64-unknown-linux-musl/release ubix
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.artifact }}-${{ env.VERSION }}
-          path: ${{ matrix.artifact }}-${{ env.VERSION }}.tar.gz
+          name: ubix-linux-${{ env.VERSION }}
+          path: ubix-linux-*-${{ env.VERSION }}.tar.gz
+          if-no-files-found: error
+
+  build-macos:
+    runs-on: macos-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - name: Build and package
+        run: |
+          cargo build --release --locked --target aarch64-apple-darwin
+          tar czf "ubix-darwin-arm64-$VERSION.tar.gz" -C target/aarch64-apple-darwin/release ubix
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ubix-darwin-arm64-${{ env.VERSION }}
+          path: ubix-darwin-arm64-${{ env.VERSION }}.tar.gz
+          if-no-files-found: error
 
   release:
-    needs: build
+    needs: [build-linux, build-macos]
     runs-on: ubuntu-latest
 
     steps:
       - uses: actions/checkout@v4
 
+      # One subdirectory per artifact; the Linux one holds both tarballs.
       - name: Download all artifacts
         uses: actions/download-artifact@v4
         with:
