@@ -14,7 +14,9 @@
 //! `keep_tree` set, the named archive directory is kept intact under the tool's
 //! tree dir (`<data_dir>/trees/<name>/<version>-<id>`) and the executables are
 //! exposed as symlinks into it — for tools such as the AWS CLI whose binary
-//! loads bundled runtime files (`libpython…so`) from beside itself.
+//! loads bundled runtime files (`libpython…so`) from beside itself. With
+//! `keep_tree_auto` (aqua imports) the extracted archive decides: see
+//! [`detect_tree`].
 
 use std::path::{Component, Path, PathBuf};
 
@@ -95,18 +97,25 @@ pub fn install(
         bail!("url source received non-url spec `{}`", tool.spec);
     }
     let templated = template::is_templated(&parsed.locator, tool);
-    // `keep_tree`: (kept dir, the tool's tree dir, links), validated before
-    // any download. The tree dir is named by the raw tool key, so a key that
-    // is not one plain path component (`..`, `a/b`) is refused.
-    let tree = match tool.keep_tree.as_deref() {
-        Some(keep) => {
-            let mut parts = Path::new(default_name).components();
-            if !matches!((parts.next(), parts.next()), (Some(Component::Normal(_)), None)) {
+    // `keep_tree` / `keep_tree_auto`: (layout, the tool's tree dir, links),
+    // validated before any download. An explicit `keep_tree` wins. The tree dir
+    // is named by the raw tool key, so a key that is not one plain path
+    // component (`..`, `a/b`) is refused — or, for auto, just copied.
+    let single_component = {
+        let mut parts = Path::new(default_name).components();
+        matches!((parts.next(), parts.next()), (Some(Component::Normal(_)), None))
+    };
+    let tree = match (tool.keep_tree.as_deref(), tool.keep_tree_auto) {
+        (Some(keep), _) => {
+            if !single_component {
                 bail!("`keep_tree` needs a tool name that is a single path component (got `{default_name}`)");
             }
-            Some((keep, trees_root.join(default_name), tree_links(tool, default_name)?))
+            Some((Some(keep), trees_root.join(default_name), tree_links(tool, default_name)?))
         }
-        None => None,
+        (None, Some(true)) if single_component => {
+            Some((None, trees_root.join(default_name), tree_links(tool, default_name)?))
+        }
+        _ => None,
     };
 
     // Resolve the version + effective URL. Fixed URL → "url" sentinel, no render;
@@ -128,10 +137,22 @@ pub fn install(
         discover_and_verify(http, &url, &content_sha)?;
     }
 
+    // Auto only applies to a tar/zip; a bare binary has no tree to keep.
+    let tree = tree.filter(|(keep, ..)| {
+        keep.is_some() || archive::ArchiveFormat::detect(&url).holds_tree()
+    });
     let (install_paths, install_root) = if let Some((keep, tree_dir, wanted)) = tree {
-        let paths =
-            install_tree_from_bytes(&url, &bytes, keep, &wanted, install_dir, &tree_dir, &installed_version)?;
-        (paths, Some(tree_dir))
+        match keep {
+            Some(keep) => {
+                let paths = install_tree_from_bytes(
+                    &url, &bytes, keep, &wanted, install_dir, &tree_dir, &installed_version,
+                )?;
+                (paths, Some(tree_dir))
+            }
+            None => install_auto_from_bytes(
+                &url, &bytes, tool, &wanted, install_dir, &tree_dir, &installed_version, default_name,
+            )?,
+        }
     } else {
         let paths = install_from_bytes(
             &url,
@@ -185,12 +206,24 @@ pub fn install_from_bytes(
         .tempdir()
         .context("creating staging tempdir")?;
     let extracted = archive::extract_all(name_hint, bytes, staging.path())?;
+    copy_selected(&extracted, install_dir, exe, exes, rename, default_name)
+}
 
+/// Copy the wanted exe/exes out of `extracted` (chmod +x, atomic install) into
+/// `install_dir`. Returns the installed paths.
+fn copy_selected(
+    extracted: &[PathBuf],
+    install_dir: &Path,
+    exe: Option<&str>,
+    exes: Option<&[String]>,
+    rename: Option<&str>,
+    default_name: &str,
+) -> Result<Vec<PathBuf>> {
     // Select by `exe`/default name (NOT by `rename`), then apply `rename` to the
     // single-exe destination. Selecting by `rename` would look for an archive
     // entry that does not exist and, worse, install `exe`-selected files under
     // their original name (ignoring `rename` entirely).
-    let mut selections = select_exes(&extracted, exe, exes, default_name)?;
+    let mut selections = select_exes(extracted, exe, exes, default_name)?;
     if let Some(new_name) = rename {
         if let Some(first) = selections.first_mut() {
             first.1 = new_name.to_string();
@@ -243,12 +276,8 @@ fn tree_links(tool: &ToolConfig, default_name: &str) -> Result<Vec<(PathBuf, Str
 }
 
 /// `keep_tree` installer: extract `bytes` into a staging dir inside `tree_dir`,
-/// verify every `wanted` path exists under the kept directory `keep`, move
-/// that directory to `tree_dir/<version>-<id>`, then point a symlink per
-/// executable in `install_dir` at it. A failure at any step leaves the previous
-/// install working and removes the new tree. After success, trees other than
-/// the new one and the one the links pointed at before (kept for still-running
-/// processes) are pruned. Returns the links.
+/// check the kept directory `keep` exists, then [`publish_tree`] it. Returns
+/// the links.
 fn install_tree_from_bytes(
     name_hint: &str,
     bytes: &[u8],
@@ -259,24 +288,107 @@ fn install_tree_from_bytes(
     version: &str,
 ) -> Result<Vec<PathBuf>> {
     let keep_rel = safe_relative(keep, "keep_tree")?;
+    let (staging, unpacked) = stage_archive(name_hint, bytes, tree_dir)?;
+    let kept = unpacked.join(&keep_rel);
+    if !kept.is_dir() {
+        bail!("`keep_tree` directory `{keep}` not found in the downloaded archive");
+    }
+    let what = format!("`keep_tree` directory `{keep}`");
+    publish_tree(staging, &kept, wanted, &what, install_dir, tree_dir, version)
+}
+
+/// `keep_tree_auto` installer: extract into a staging dir inside `tree_dir`
+/// and let [`detect_tree`] decide. A bundled runtime → publish the detected
+/// root like `keep_tree` (returns the tree dir as `install_root`); otherwise
+/// copy the exes exactly as a plain install would and drop the staging.
+#[allow(clippy::too_many_arguments)]
+fn install_auto_from_bytes(
+    name_hint: &str,
+    bytes: &[u8],
+    tool: &ToolConfig,
+    wanted: &[(PathBuf, String)],
+    install_dir: &Path,
+    tree_dir: &Path,
+    version: &str,
+    default_name: &str,
+) -> Result<(Vec<PathBuf>, Option<PathBuf>)> {
+    let (staging, unpacked) = stage_archive(name_hint, bytes, tree_dir)?;
+    match detect_tree(&unpacked, wanted)? {
+        Some(found) => {
+            let shown = if found.root.as_os_str().is_empty() {
+                ".".to_string()
+            } else {
+                found.root.display().to_string()
+            };
+            crate::step!("keeping archive dir `{shown}` ({})", found.reasons.join(", "));
+            let kept = unpacked.join(&found.root);
+            let what = format!("archive dir `{shown}`");
+            let paths =
+                publish_tree(staging, &kept, &found.links, &what, install_dir, tree_dir, version)?;
+            Ok((paths, Some(tree_dir.to_path_buf())))
+        }
+        None => {
+            let extracted = archive::collect_files(&unpacked)?;
+            let paths = copy_selected(
+                &extracted,
+                install_dir,
+                tool.exe.as_deref(),
+                tool.exes.as_deref(),
+                tool.rename.as_deref(),
+                default_name,
+            );
+            drop(staging);
+            // Only if nothing else (an earlier tree) lives there.
+            let _ = std::fs::remove_dir(tree_dir).and_then(|()| match tree_dir.parent() {
+                Some(trees_root) => std::fs::remove_dir(trees_root),
+                None => Ok(()),
+            });
+            Ok((paths?, None))
+        }
+    }
+}
+
+/// Extract `bytes` into a fresh staging dir inside `tree_dir` (same
+/// filesystem as the final tree, so publishing it is a rename). Returns the
+/// staging guard and the unpack dir within it.
+fn stage_archive(
+    name_hint: &str,
+    bytes: &[u8],
+    tree_dir: &Path,
+) -> Result<(tempfile::TempDir, PathBuf)> {
     std::fs::create_dir_all(tree_dir)
         .with_context(|| format!("creating {}", tree_dir.display()))?;
-    // Staging lives inside tree_dir so the final move is a same-filesystem rename.
     let staging = tempfile::Builder::new()
         .prefix(STAGE_PREFIX)
         .tempdir_in(tree_dir)
         .with_context(|| format!("creating staging dir in {}", tree_dir.display()))?;
     let unpacked = staging.path().join("unpack");
     archive::extract_into(name_hint, bytes, &unpacked)?;
-    let kept = unpacked.join(&keep_rel);
-    if !kept.is_dir() {
-        bail!("`keep_tree` directory `{keep}` not found in the downloaded archive");
-    }
+    Ok((staging, unpacked))
+}
+
+/// Publish `kept` (a dir inside `staging`, described by `what` in errors):
+/// verify every `wanted` path exists under it, move it to
+/// `tree_dir/<version>-<id>`, check each entry still resolves inside the moved
+/// tree (an exe symlink pointing elsewhere is refused), then point a symlink
+/// per executable in `install_dir` at it. A failure at any step leaves the
+/// previous install working and removes the new tree. After success, trees
+/// other than the new one and the one the links pointed at before (kept for
+/// still-running processes) are pruned. Returns the links.
+fn publish_tree(
+    staging: tempfile::TempDir,
+    kept: &Path,
+    wanted: &[(PathBuf, String)],
+    what: &str,
+    install_dir: &Path,
+    tree_dir: &Path,
+    version: &str,
+) -> Result<Vec<PathBuf>> {
     // Validate every executable before publishing anything.
     for (rel, _) in wanted {
         let path = kept.join(rel);
         if !path.is_file() {
-            bail!("`{}` not found under `keep_tree` directory `{keep}`", rel.display());
+            bail!("`{}` not found under {what}", rel.display());
         }
         archive::make_executable(&path)?;
     }
@@ -292,13 +404,22 @@ fn install_tree_from_bytes(
     if final_dir.exists() {
         bail!("tree directory {} already exists", final_dir.display());
     }
-    std::fs::rename(&kept, &final_dir).with_context(|| {
+    std::fs::rename(kept, &final_dir).with_context(|| {
         format!("moving {} to {}", kept.display(), final_dir.display())
     })?;
     drop(staging); // the rest of the unpacked archive
     // Links must not depend on the cwd: make the target absolute.
     let final_dir = std::fs::canonicalize(&final_dir)
         .with_context(|| format!("resolving {}", final_dir.display()))?;
+    // Only link what resolves inside the tree now that the rest is gone.
+    for (rel, _) in wanted {
+        let inside = std::fs::canonicalize(final_dir.join(rel))
+            .is_ok_and(|p| p.starts_with(&final_dir) && p.is_file());
+        if !inside {
+            let _ = std::fs::remove_dir_all(&final_dir);
+            bail!("`{}` does not resolve to a file inside {what}", rel.display());
+        }
+    }
 
     // The canonical tree dir, so link targets compare against it.
     let trees_root = final_dir.parent().unwrap_or(tree_dir).to_path_buf();
@@ -324,6 +445,154 @@ fn install_tree_from_bytes(
             Err(e)
         }
     }
+}
+
+/// Directory names that hold a program's runtime rather than docs: native/JVM
+/// libraries, helper executables, a PyInstaller one-dir bundle.
+const RUNTIME_DIRS: &[&str] = &["lib", "lib64", "libexec", "_internal"];
+
+/// A shared library by name: `*.so`, `*.so.<digits>…`, `*.dylib`, `*.dll`.
+fn is_shared_lib(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".dylib") || lower.ends_with(".dll") {
+        return true;
+    }
+    let mut parts = lower.split('.').skip(1); // skip the stem
+    parts.by_ref().any(|p| p == "so")
+        && parts.all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// What [`detect_tree`] decided to keep.
+#[derive(Debug, PartialEq)]
+struct DetectedTree {
+    /// Archive-relative dir to keep (`""` = the whole archive).
+    root: PathBuf,
+    /// `(path relative to root, link name)` per wanted exe.
+    links: Vec<(PathBuf, String)>,
+    /// The signals that triggered keeping, for the progress line.
+    reasons: Vec<String>,
+}
+
+/// Decide statically (nothing is executed, no `ldd`) whether an extracted
+/// archive bundles a runtime its executables need. Each `wanted` entry
+/// (`exe`/`exes`, matched as a path suffix — a bare name matches by basename,
+/// shallowest then first in path order) must be found as a file or symlink,
+/// else `None` (the plain copy then reports the miss or picks the sole file).
+///
+/// Signals, any one of which keeps a tree:
+/// * a wanted exe is a symlink (it must resolve inside the archive);
+/// * a shared library anywhere ([`is_shared_lib`]);
+/// * a [`RUNTIME_DIRS`] directory anywhere.
+///
+/// No signal (a standalone binary plus README/LICENSE/completions/man) →
+/// `None`: copy. Otherwise the root is the deepest directory containing each
+/// exe's dir, each symlink target's dir, each library's dir and each runtime
+/// dir's parent — so `pkg/bin/tool` + `pkg/lib/` keeps `pkg`, and aws-cli's
+/// `aws/dist/{aws,libpython…so}` keeps `aws/dist` (not the `aws/install`
+/// beside it).
+fn detect_tree(unpacked: &Path, wanted: &[(PathBuf, String)]) -> Result<Option<DetectedTree>> {
+    let entries = walk_tree(unpacked)?;
+    let base = std::fs::canonicalize(unpacked)
+        .with_context(|| format!("resolving {}", unpacked.display()))?;
+    let parent = |p: &Path| p.parent().map(Path::to_path_buf).unwrap_or_default();
+    let mut anchors: Vec<PathBuf> = Vec::new();
+    let mut reasons: Vec<String> = Vec::new();
+    let mut found: Vec<(PathBuf, String)> = Vec::new();
+
+    for (want, link) in wanted {
+        let pick = entries
+            .iter()
+            .filter(|(rel, kind)| *kind != EntryKind::Dir && rel.ends_with(want))
+            .min_by_key(|(rel, _)| (rel.components().count(), rel.clone()));
+        let Some((rel, kind)) = pick else {
+            return Ok(None);
+        };
+        anchors.push(parent(rel));
+        if *kind == EntryKind::Link {
+            let target = std::fs::canonicalize(unpacked.join(rel))
+                .ok()
+                .and_then(|t| t.strip_prefix(&base).ok().map(Path::to_path_buf))
+                .with_context(|| {
+                    format!("`{}` is a symlink that does not resolve inside the archive", rel.display())
+                })?;
+            anchors.push(parent(&target));
+            reasons.push(format!("`{}` is a symlink", rel.display()));
+        }
+        found.push((rel.clone(), link.clone()));
+    }
+
+    let (mut libs, mut dirs) = (Vec::new(), Vec::new());
+    for (rel, kind) in &entries {
+        let name = rel.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        match kind {
+            EntryKind::Dir if RUNTIME_DIRS.contains(&name) => {
+                anchors.push(parent(rel));
+                dirs.push(rel);
+            }
+            EntryKind::File | EntryKind::Link if is_shared_lib(name) => {
+                anchors.push(parent(rel));
+                libs.push(rel);
+            }
+            _ => {}
+        }
+    }
+    for (label, hits) in [("shared library", &libs), ("runtime dir", &dirs)] {
+        if let Some(first) = hits.first() {
+            let more = match hits.len() - 1 {
+                0 => String::new(),
+                n => format!(" +{n} more"),
+            };
+            reasons.push(format!("{label} `{}`{more}", first.display()));
+        }
+    }
+    if reasons.is_empty() {
+        return Ok(None);
+    }
+
+    let mut root: Vec<Component> = anchors[0].components().collect();
+    for a in &anchors[1..] {
+        let n = root.iter().zip(a.components()).take_while(|(x, y)| **x == *y).count();
+        root.truncate(n);
+    }
+    let root: PathBuf = root.into_iter().collect();
+    let links = found
+        .into_iter()
+        .map(|(rel, link)| (rel.strip_prefix(&root).unwrap_or(&rel).to_path_buf(), link))
+        .collect();
+    Ok(Some(DetectedTree { root, links, reasons }))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EntryKind {
+    File,
+    Link,
+    Dir,
+}
+
+/// Every entry under `dir` (relative paths, sorted), symlinks reported as
+/// such and never followed.
+fn walk_tree(dir: &Path) -> Result<Vec<(PathBuf, EntryKind)>> {
+    let mut out = Vec::new();
+    let mut stack = vec![PathBuf::new()];
+    while let Some(rel) = stack.pop() {
+        let abs = dir.join(&rel);
+        for entry in std::fs::read_dir(&abs).with_context(|| format!("reading dir {}", abs.display()))? {
+            let entry = entry?;
+            let ft = entry.file_type()?;
+            let child = rel.join(entry.file_name());
+            let kind = if ft.is_symlink() {
+                EntryKind::Link
+            } else if ft.is_dir() {
+                stack.push(child.clone());
+                EntryKind::Dir
+            } else {
+                EntryKind::File
+            };
+            out.push((child, kind));
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(out)
 }
 
 /// The `trees_root/<entry>` dir a symlink at `link` points into, if any.
@@ -1052,6 +1321,183 @@ mod tests {
         assert!(env.bin.join("aws_completer").symlink_metadata().is_err());
         assert_eq!(std::fs::read(env.bin.join("aws")).unwrap(), b"v");
         assert!(env.trees.is_dir());
+    }
+
+    // ---- keep_tree_auto ----
+
+    /// A tar.gz of `(path, Some(data))` files and `(path, None)` → symlink to
+    /// `link_target` entries.
+    fn targz_with_links(files: &[(&str, &[u8])], links: &[(&str, &str)]) -> Vec<u8> {
+        let mut tar_bytes = Vec::new();
+        {
+            let mut b = tar::Builder::new(&mut tar_bytes);
+            for (path, data) in files {
+                let mut h = tar::Header::new_gnu();
+                h.set_size(data.len() as u64);
+                h.set_mode(0o755);
+                h.set_cksum();
+                b.append_data(&mut h, path, *data).unwrap();
+            }
+            for (path, target) in links {
+                let mut h = tar::Header::new_gnu();
+                h.set_entry_type(tar::EntryType::Symlink);
+                h.set_size(0);
+                h.set_mode(0o777);
+                b.append_link(&mut h, path, target).unwrap();
+            }
+            b.finish().unwrap();
+        }
+        let mut gz = Vec::new();
+        let mut e = flate2::write::GzEncoder::new(&mut gz, flate2::Compression::default());
+        e.write_all(&tar_bytes).unwrap();
+        e.finish().unwrap();
+        gz
+    }
+
+    /// A templated tool with `keep_tree_auto` and these exes.
+    fn auto_tool(url: &str, exes: &[&str]) -> ToolConfig {
+        let mut tool = ToolConfig::from_spec(format!("url:{url}"));
+        tool.keep_tree_auto = Some(true);
+        match exes {
+            [one] => tool.exe = Some(one.to_string()),
+            many => tool.exes = Some(many.iter().map(|s| s.to_string()).collect()),
+        }
+        tool
+    }
+
+    fn only_tree(env: &Env) -> PathBuf {
+        let trees = entries(&env.trees);
+        assert_eq!(trees.len(), 1, "{trees:?}");
+        std::fs::canonicalize(&trees[0]).unwrap()
+    }
+
+    #[test]
+    fn auto_keeps_aws_dist_from_bundled_libpython() {
+        use crate::http::MockHttp;
+        // The aws-cli shape with basename exes (what the aqua import writes): no
+        // `keep_tree`, the libpython beside `aws` selects `aws/dist`.
+        let url = "https://example.com/awscli.tar.gz";
+        let http = MockHttp::new().with_bytes(url, aws_archive(b"aws-v2"));
+        let env = env();
+        let out = install_aws(&env, &auto_tool(url, &["aws", "aws_completer"]), &http).unwrap();
+        assert_eq!(out.install_root.as_deref(), Some(env.trees.as_path()));
+        assert_eq!(out.install_paths, vec![env.bin.join("aws"), env.bin.join("aws_completer")]);
+        let tree = only_tree(&env);
+        assert!(tree.join("libpython3.14.so.1.0").is_file());
+        assert!(tree.join("awscli/data/ac.index").is_file());
+        assert!(!tree.join("install").exists(), "the installer beside dist is not kept");
+        assert_eq!(std::fs::read_link(env.bin.join("aws")).unwrap(), tree.join("aws"));
+        assert_eq!(std::fs::read(env.bin.join("aws")).unwrap(), b"aws-v2");
+    }
+
+    #[test]
+    fn auto_keeps_common_root_for_sibling_resource_dirs() {
+        use crate::http::MockHttp;
+        let env = env();
+        // pkg/bin/tool needs pkg/lib (no shared lib, just the runtime dir).
+        let url = "https://example.com/pkg.tar.gz";
+        let http = MockHttp::new().with_bytes(
+            url,
+            targz(&[("pkg/bin/tool", b"tool"), ("pkg/lib/tool.jar", b"jar"), ("pkg/README.md", b"r")]),
+        );
+        install_aws(&env, &auto_tool(url, &["tool"]), &http).unwrap();
+        let tree = only_tree(&env);
+        assert_eq!(std::fs::read_link(env.bin.join("tool")).unwrap(), tree.join("bin/tool"));
+        assert!(tree.join("lib/tool.jar").is_file());
+
+        // An exe symlinked into libexec/: the root covers link and target.
+        let env = self::env(); // `env` is shadowed above
+        let url = "https://example.com/linked.tar.gz";
+        let http = MockHttp::new().with_bytes(
+            url,
+            targz_with_links(
+                &[("pkg/libexec/real-tool", b"real"), ("pkg/share/data.txt", b"d")],
+                &[("pkg/bin/tool", "../libexec/real-tool")],
+            ),
+        );
+        install_aws(&env, &auto_tool(url, &["tool"]), &http).unwrap();
+        let tree = only_tree(&env);
+        assert_eq!(std::fs::read_link(env.bin.join("tool")).unwrap(), tree.join("bin/tool"));
+        assert_eq!(std::fs::read(env.bin.join("tool")).unwrap(), b"real");
+        assert!(tree.join("share/data.txt").is_file());
+    }
+
+    #[test]
+    fn auto_copies_standalone_binary_with_docs() {
+        use crate::http::MockHttp;
+        let env = env();
+        let url = "https://example.com/tool.tar.gz";
+        let http = MockHttp::new().with_bytes(
+            url,
+            targz(&[
+                ("tool-1.0/tool", b"tool"),
+                ("tool-1.0/LICENSE", b"l"),
+                ("tool-1.0/README.md", b"r"),
+                ("tool-1.0/completions/tool.bash", b"c"),
+                ("tool-1.0/doc/tool.1", b"m"),
+            ]),
+        );
+        let out = install_aws(&env, &auto_tool(url, &["tool"]), &http).unwrap();
+        assert_eq!(out.install_root, None);
+        assert_eq!(out.install_paths, vec![env.bin.join("tool")]);
+        assert!(env.bin.join("tool").symlink_metadata().unwrap().file_type().is_file());
+        assert_eq!(std::fs::read(env.bin.join("tool")).unwrap(), b"tool");
+        assert!(!env.trees.exists() && !env.trees.parent().unwrap().exists(), "no tree dir left");
+    }
+
+    #[test]
+    fn explicit_keep_tree_wins_and_plain_url_still_copies() {
+        use crate::http::MockHttp;
+        let url = "https://example.com/pkg.tar.gz";
+        let bytes = targz(&[("pkg/bin/tool", b"tool"), ("pkg/bin/libx.so", b"x"), ("pkg/etc/conf", b"c")]);
+        let http = MockHttp::new().with_bytes(url, bytes);
+        // Auto alone would keep `pkg/bin`; the explicit dir is used instead.
+        let env = env();
+        let mut tool = auto_tool(url, &["bin/tool"]);
+        tool.keep_tree = Some("pkg".into());
+        install_aws(&env, &tool, &http).unwrap();
+        assert!(only_tree(&env).join("etc/conf").is_file());
+
+        // A hand-written url config (no marker) copies, libraries or not.
+        let env = self::env();
+        let mut plain = auto_tool(url, &["tool"]);
+        plain.keep_tree_auto = None;
+        let out = install_aws(&env, &plain, &http).unwrap();
+        assert_eq!(out.install_root, None);
+        assert!(env.bin.join("tool").symlink_metadata().unwrap().file_type().is_file());
+        assert!(!env.trees.exists());
+
+        // A bare binary download is never a tree, marker or not.
+        let env = self::env();
+        let raw = "https://example.com/rawtool";
+        let http = MockHttp::new().with_bytes(raw, b"raw".to_vec());
+        let out = install_aws(&env, &auto_tool(raw, &["rawtool"]), &http).unwrap();
+        assert_eq!(out.install_root, None);
+        assert!(env.bin.join("rawtool").is_file());
+    }
+
+    #[test]
+    fn auto_refuses_exe_symlink_leaving_the_archive() {
+        use crate::http::MockHttp;
+        let env = env();
+        let url = "https://example.com/bad.tar.gz";
+        let http = MockHttp::new().with_bytes(
+            url,
+            targz_with_links(&[("pkg/README", b"r")], &[("pkg/tool", "/bin/sh")]),
+        );
+        let err = install_aws(&env, &auto_tool(url, &["tool"]), &http).unwrap_err();
+        assert!(err.to_string().contains("does not resolve inside the archive"), "{err}");
+        assert!(!env.bin.exists(), "nothing published");
+    }
+
+    #[test]
+    fn shared_library_names() {
+        for yes in ["libpython3.14.so.1.0", "libx.so", "_awscrt.abi3.so", "x.dylib", "X.DLL"] {
+            assert!(is_shared_lib(yes), "{yes}");
+        }
+        for no in ["tool", "so", "README.so.md", "a.sock", "libx.so.1.rc", "tool.solib"] {
+            assert!(!is_shared_lib(no), "{no}");
+        }
     }
 
     #[test]

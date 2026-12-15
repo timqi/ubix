@@ -140,6 +140,9 @@ pub fn generate_snippet(name: &str, tool: &ToolConfig) -> String {
     if let Some(k) = &tool.keep_tree {
         out.push_str(&format!("keep_tree = \"{k}\"\n"));
     }
+    if let Some(a) = tool.keep_tree_auto {
+        out.push_str(&format!("keep_tree_auto = {a}\n"));
+    }
     if let Some(PlatformString::PerPlatform(map)) = &tool.matching {
         out.push_str(&format!("[tools.{name}.matching]\n"));
         for (k, v) in map {
@@ -281,14 +284,16 @@ packages:
     }
 
     #[test]
-    fn aws_cli_resolves_to_kept_tree_url_config() {
+    fn aws_cli_resolves_to_auto_tree_url_config() {
         // aws/aws-cli publishes no GitHub Releases: nothing but registry.yaml is
         // canned, so synth must not touch releases/latest.
         let yaml = include_str!("../../tests/fixtures/aqua/aws_aws-cli.yaml");
         let http = MockHttp::new().with_text(&registry::pkg_url("aws", "aws-cli"), yaml);
         let (name, tool) = resolve_package(&http, "aws", "aws-cli", None).unwrap();
         assert_eq!(name, "aws-cli");
-        assert_eq!(tool.keep_tree.as_deref(), Some("aws/dist"));
+        // Layout is decided from the downloaded archive, not the registry.
+        assert_eq!(tool.keep_tree, None);
+        assert_eq!(tool.keep_tree_auto, Some(true));
         assert_eq!(tool.version_source.as_deref(), Some("github_tag:aws/aws-cli"));
         let snippet = generate_snippet(&name, &tool);
         let cfg: crate::config::Config = toml::from_str(&snippet).unwrap();

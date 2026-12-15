@@ -206,6 +206,13 @@ pub struct ToolConfig {
     /// their binary. Unset = copy only the selected executables (default).
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub keep_tree: Option<String>,
+    /// Decide per archive whether to keep a tree (set by aqua imports): after
+    /// extraction, a static scan for bundled-runtime signals (symlinked exe,
+    /// shared libraries, `lib/`-style dirs) keeps the smallest covering
+    /// directory as with `keep_tree`; none → plain copy. An explicit
+    /// `keep_tree` wins.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub keep_tree_auto: Option<bool>,
 
     // ---- lifecycle hooks (any source; see `hooks.rs`) ----
     /// argv run after a successful install/upgrade of this tool (no shell).

@@ -3959,6 +3959,23 @@ mod tests {
     }
 
     #[test]
+    fn auto_tree_from_aqua_import_reaches_state_and_remove() {
+        // What `add aqua:aws/aws-cli` writes now: basename exes + the marker.
+        let auto = "spec = \"url:https://example.com/aws-{version}.zip\"\nversion = \"1\"\n\
+                    keep_tree_auto = true\nexes = [\"aws\", \"aws_completer\"]";
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        run_cmd(&tree_app(root, auto), &["upgrade", "aws-cli"]);
+        let trees = root.join("data").join(TREES_DIR).join("aws-cli");
+        assert_eq!(load_state(root).tools["aws-cli"].install_root.as_deref(), Some(trees.as_path()));
+        assert!(root.join("bin/aws").symlink_metadata().unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read(root.join("bin/aws")).unwrap(), b"one");
+        run_cmd(&tree_app(root, auto), &["remove", "aws-cli"]);
+        assert!(!trees.exists());
+        assert!(root.join("bin/aws").symlink_metadata().is_err());
+    }
+
+    #[test]
     fn dropping_keep_tree_on_upgrade_retires_tree_after_state_save() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();

@@ -188,6 +188,7 @@ spec = "go:example.com/cmd/gotool@latest"
 | `version_source` | template | 版本发现来源，如 `github:owner/repo`（最新 release）/ `github_tag:owner/repo`（最新 tag）（§5.7） |
 | `arch_replace`/`os_replace` | template | 运行时 arch/os token → URL token 映射（如 `amd64→x64`） |
 | `keep_tree` | url | 保留归档内该目录（如 `aws/dist`，`.`=整个归档）于 `<data_dir>/trees/<name>/`，`exe`/`exes`（相对该目录）以 symlink 暴露到 `install_dir`（§5.7） |
+| `keep_tree_auto` | url | `true`=解压后静态检查归档决定是否保留目录（aqua 导入的 tar/zip 自动设置）；显式 `keep_tree` 优先（§5.7） |
 | `post_install` | 任意 | argv 数组（无 shell）；成功 install/upgrade/`--force` 重装后执行（§8.11） |
 | `pre_remove` | 任意 | argv 数组（无 shell）；`remove`/`upgrade --prune` 删除二进制**之前**执行，失败则不删（§8.11） |
 
@@ -294,7 +295,8 @@ darwin-arm64 = "codex-aarch64-apple-darwin.zst"
 面向「不在 GitHub Release、而是托管在固定 CDN/GCS，按版本模板下载」的工具（典型：claude-code）。区别于 `url:`（固定链接、无 latest）。
 - **spec** = `template:<URL模板>`（`http:` 兼容别名）；模板变量 `{version}`（去前导 `v`）/ `{tag}`（原始 tag）/ `{os}`（GOOS：linux/darwin/…）/ `{arch}`（GOARCH：amd64/arm64/…）。替换前套用 `arch_replace`/`os_replace`（映射运行时 token → URL token，如 `amd64→x64`）。
 - **版本发现**：优先级 `tag`/`version`（pin） > `version_source`。`version_source = "github:owner/repo"` → 查该仓库最新 release/tag（复用 §7.1 github 查询），去掉前导 `v` 作 `{version}`；`github_tag:owner/repo` → 取 tags API 首页中最高的稳定版本 tag（无 Release 的仓库，如 aws/aws-cli）。两者皆无 → 报错。aqua 转换：`version_source: github_tag` 的包生成 `github_tag:`，裸 `{{.Version}}` 映射为 `{tag}`。
-- **`keep_tree`**：二进制依赖同目录运行时文件（如 AWS CLI 的 `libpython*.so`）时，整个目录解压到 `trees/<name>/<version>-<id>`，`install_dir` 中替换 symlink（失败则回滚已切换的链接、恢复被替换的普通文件并删除新树），之后只保留新树和上一代树（供仍在运行的旧进程使用）；任一步失败旧安装不受影响。tool 名必须是单一路径组件。remove 删 symlink 及 `trees/<name>`；去掉 `keep_tree` 或换源时，state 保存后删除旧树及不再追踪的指向旧树的链接。`github_tag:` 前 100 个标签中没有稳定版本号时报错。aqua 转换：仅白名单包（目前 `aws/aws-cli`）自动设置，取 `files[].src` 的共同子目录。
+- **`keep_tree`**：二进制依赖同目录运行时文件（如 AWS CLI 的 `libpython*.so`）时，整个目录解压到 `trees/<name>/<version>-<id>`，`install_dir` 中替换 symlink（失败则回滚已切换的链接、恢复被替换的普通文件并删除新树），之后只保留新树和上一代树（供仍在运行的旧进程使用）；任一步失败旧安装不受影响。tool 名必须是单一路径组件。remove 删 symlink 及 `trees/<name>`；去掉 `keep_tree` 或换源时，state 保存后删除旧树及不再追踪的指向旧树的链接。`github_tag:` 前 100 个标签中没有稳定版本号时报错。`keep_tree` 永不由 aqua 转换生成。
+- **`keep_tree_auto`**：aqua 导入的 tar/zip 包写入 `keep_tree_auto = true`（`exe`/`exes` 仍为文件名），手写 url 配置不设则照旧只复制。解压后仅做静态检查（不运行程序、不调 `ldd`），任一信号即保留：入口是软链接（须解析到归档内）、存在共享库（`*.so`/`*.so.N`/`*.dylib`/`*.dll`）、存在 `lib`/`lib64`/`libexec`/`_internal` 目录。保留根为入口所在目录、软链接目标目录、共享库所在目录及运行时目录父目录的最深公共祖先（AWS CLI → `aws/dist`；`pkg/bin/tool`+`pkg/lib/` → `pkg`），之后与 `keep_tree` 同一发布/生命周期，且入口须在新树内解析为文件才发布链接。无信号（独立二进制 + README/LICENSE/补全/man）→ 照旧复制。入口按路径后缀在归档中匹配（同名取最浅、再按路径序）。缺该标记的旧导入配置行为不变（已显式 `keep_tree` 的 aws-cli 无需重导）。
 - **libc 变体**：Linux musl 上若设了 `url_musl` 用之，否则用 `url`（复用平台 libc 探测）。
 - **格式**：按渲染后 URL 扩展名走 §5.2 的解压/提取；无扩展（如 `/claude`）→ 裸二进制。支持 `exe`/`exes`/`rename`。
 - **state**：`source="http"`，记 resolved 版本、渲染后的 asset 名、sha256、locator(模板)。

@@ -45,6 +45,12 @@ impl ArchiveFormat {
             ArchiveFormat::Raw
         }
     }
+
+    /// Whether this format unpacks to a directory tree (tar/zip), as opposed to
+    /// a single file (`Gz`/`Raw`).
+    pub fn holds_tree(self) -> bool {
+        !matches!(self, ArchiveFormat::Gz | ArchiveFormat::Raw)
+    }
 }
 
 /// Extract `bytes` (an archive named `name`) fully into `dest_dir`, returning
