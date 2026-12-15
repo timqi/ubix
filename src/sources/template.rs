@@ -407,17 +407,19 @@ mod tests {
         tool.exe = Some("claude".into());
 
         // On a glibc linux/amd64 test host the rendered URL is the x64 glibc one;
-        // serve that. To keep the test host-agnostic, serve BOTH candidate URLs.
+        // serve that. To keep the test host-agnostic, serve BOTH candidate URLs
+        // for the host arch (arm64 hosts render `arm64`, not `x64`).
         let ver = "1.0.88";
+        let host_arch = apply_replace(platform::goarch(), Some(&arch_map()));
         let glibc_url = format!(
             "https://storage.googleapis.com/claude-code-dist-86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases/{ver}/{os}-{arch}/claude",
             os = platform::goos(),
-            arch = "x64",
+            arch = host_arch,
         );
         let musl_url = format!(
             "https://storage.googleapis.com/claude-code-dist-86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases/{ver}/{os}-{arch}-musl/claude",
             os = platform::goos(),
-            arch = "x64",
+            arch = host_arch,
         );
         let http = MockHttp::new()
             .with_text(
