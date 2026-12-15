@@ -191,6 +191,7 @@ pub fn install(tool: &ToolConfig, runner: &dyn CommandRunner) -> Result<InstallO
         installed_version: tool.version.clone().unwrap_or_else(|| "latest".into()),
         resolved_asset: None,
         install_paths: tracked_paths(runner, &parsed.locator),
+        install_root: None,
         sha256: None,
     })
 }
@@ -214,6 +215,7 @@ pub fn upgrade(tool: &ToolConfig, runner: &dyn CommandRunner) -> Result<InstallO
         installed_version: tool.version.clone().unwrap_or_else(|| "latest".into()),
         resolved_asset: None,
         install_paths: tracked_paths(runner, &parsed.locator),
+        install_root: None,
         sha256: None,
     })
 }

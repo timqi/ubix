@@ -16,7 +16,9 @@ use crate::report::{self, Action, UpgradeEntry};
 use crate::runner::{CommandRunner, SystemRunner};
 use crate::sources::github::GithubSource;
 use crate::sources::template as template_source;
-use crate::sources::{cargo, gitlab, go, npm, parse_spec, pixi, url, uv, Source, SourceKind};
+use crate::sources::{
+    self, cargo, gitlab, go, npm, parse_spec, pixi, url, uv, Source, SourceKind, TREES_DIR,
+};
 use crate::state::{LockedState, ToolRecord};
 
 /// ubix — declarative binary/CLI tool installer & tracker.
@@ -152,7 +154,8 @@ pub struct AddArgs {
     /// (template source) alternate URL template used on Linux+musl.
     #[arg(long)]
     pub url_musl: Option<String>,
-    /// (template source) where to discover the version, e.g. github:owner/repo.
+    /// (template source) where to discover the version, e.g. github:owner/repo
+    /// (latest release) or github_tag:owner/repo (latest tag).
     #[arg(long)]
     pub version_source: Option<String>,
     /// (template source) runtime-arch → url-token override, repeatable, e.g. --arch-replace amd64=x64.
@@ -428,8 +431,9 @@ impl App {
         let record = self.install_tool(&cfg, &name, &tool, force)?;
         let version = record.installed_version.clone();
         let install_paths = record.install_paths.clone();
-        locked.state.tools.insert(name.clone(), record);
+        let old = locked.state.tools.insert(name.clone(), record.clone());
         locked.save()?;
+        sources::retire_replaced_tree(old.as_ref(), &record);
 
         cfg.tools.insert(name.clone(), tool.clone());
         cfg.save(&cfg_path)?;
@@ -755,8 +759,9 @@ impl App {
             },
             |i, (_, done)| {
                 if let (Some(Ok(record)), Some(locked)) = (done, locked_opt.as_mut()) {
-                    locked.state.tools.insert(before[i].0.clone(), record.clone());
+                    let old = locked.state.tools.insert(before[i].0.clone(), record.clone());
                     locked.save()?;
+                    sources::retire_replaced_tree(old.as_ref(), record);
                 }
                 Ok(())
             },
@@ -1672,6 +1677,7 @@ impl App {
                 resolved_asset: outcome.resolved_asset,
                 module: None,
                 install_paths: outcome.install_paths,
+                install_root: outcome.install_root,
                 sha256: outcome.sha256,
                 installed_at: Some(now.clone()),
                 updated_at: Some(now),
@@ -1737,6 +1743,7 @@ impl App {
                 self.http.as_ref(),
                 self.runner.as_ref(),
                 &install_dir,
+                &self.paths.data_dir.join(TREES_DIR),
                 name,
             )?,
         };
@@ -1788,6 +1795,7 @@ impl App {
             resolved_asset: outcome.resolved_asset,
             module,
             install_paths: outcome.install_paths,
+            install_root: outcome.install_root,
             sha256: outcome.sha256,
             installed_at: Some(now.clone()),
             updated_at: Some(now),
@@ -2864,6 +2872,7 @@ mod tests {
             resolved_asset: None,
             module: None,
             install_paths: vec![],
+            install_root: None,
             sha256: None,
             installed_at: None,
             updated_at: None,
@@ -3877,5 +3886,91 @@ mod tests {
         assert_eq!(lane("github:sharkdp/fd"), None);
         assert_eq!(lane("go:golang.org/x/tools/gopls"), None);
         assert_eq!(lane("url:https://example.invalid/x"), None);
+    }
+
+    // ---- keep_tree lifecycle through the App (state + remove) ----
+
+    /// A zip in the aws-cli layout whose `aws` carries `tag`.
+    fn aws_zip(tag: &[u8]) -> Vec<u8> {
+        use std::io::Write;
+        let mut buf = std::io::Cursor::new(Vec::new());
+        let mut z = zip::ZipWriter::new(&mut buf);
+        let opts = zip::write::SimpleFileOptions::default();
+        for (name, data) in [
+            ("aws/dist/aws", tag),
+            ("aws/dist/aws_completer", b"completer".as_slice()),
+            ("aws/dist/libpython3.14.so.1.0", b"runtime".as_slice()),
+        ] {
+            z.start_file(name, opts).unwrap();
+            z.write_all(data).unwrap();
+        }
+        z.finish().unwrap();
+        buf.into_inner()
+    }
+
+    /// An App rooted in `root` (config/data/bin) declaring `aws-cli` as `tool`.
+    fn tree_app(root: &Path, tool: &str) -> App {
+        let http = MockHttp::new()
+            .with_bytes("https://example.com/aws-1.zip", aws_zip(b"one"))
+            .with_bytes("https://example.com/aws-2.zip", aws_zip(b"two"));
+        let config = format!(
+            "[settings]\ninstall_dir = \"{}\"\n[tools.aws-cli]\n{tool}\n",
+            root.join("bin").display()
+        );
+        std::fs::create_dir_all(root.join("cfg")).unwrap();
+        std::fs::write(root.join("cfg/config.toml"), config).unwrap();
+        App {
+            paths: Paths { config_dir: root.join("cfg"), data_dir: root.join("data") },
+            ..test_app(http)
+        }
+    }
+
+    fn load_state(root: &Path) -> crate::state::State {
+        let text = std::fs::read_to_string(root.join("data/state.toml")).unwrap();
+        crate::state::State::from_toml(&text).unwrap()
+    }
+
+    fn run_cmd(app: &App, args: &[&str]) {
+        let mut argv = vec!["ubix"];
+        argv.extend_from_slice(args);
+        app.run(Cli::try_parse_from(argv).unwrap()).unwrap();
+    }
+
+    const KEPT: &str = "spec = \"url:https://example.com/aws-{version}.zip\"\nversion = \"1\"\n\
+                        keep_tree = \"aws/dist\"\nexes = [\"aws\", \"aws_completer\"]";
+
+    #[test]
+    fn keep_tree_install_root_reaches_state_and_remove_deletes_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        run_cmd(&tree_app(root, KEPT), &["upgrade", "aws-cli"]);
+        let trees = root.join("data").join(TREES_DIR).join("aws-cli");
+        let state = load_state(root);
+        let rec = &state.tools["aws-cli"];
+        assert_eq!(rec.install_root.as_deref(), Some(trees.as_path()));
+        assert_eq!(std::fs::read(root.join("bin/aws")).unwrap(), b"one");
+
+        run_cmd(&tree_app(root, KEPT), &["remove", "aws-cli"]);
+        assert!(!trees.exists(), "tree removed");
+        assert!(root.join("bin/aws").symlink_metadata().is_err());
+        assert!(root.join("bin/aws_completer").symlink_metadata().is_err());
+        let state = load_state(root);
+        assert!(!state.tools.contains_key("aws-cli"));
+    }
+
+    #[test]
+    fn dropping_keep_tree_on_upgrade_retires_tree_after_state_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        run_cmd(&tree_app(root, KEPT), &["upgrade", "aws-cli"]);
+        // Upgrade to a plain install that also no longer lists aws_completer.
+        let plain = "spec = \"url:https://example.com/aws-{version}.zip\"\nversion = \"2\"\nexe = \"aws\"";
+        run_cmd(&tree_app(root, plain), &["upgrade", "aws-cli"]);
+        assert!(!root.join("data").join(TREES_DIR).join("aws-cli").exists());
+        assert!(root.join("bin/aws_completer").symlink_metadata().is_err());
+        assert!(root.join("bin/aws").symlink_metadata().unwrap().file_type().is_file());
+        assert_eq!(std::fs::read(root.join("bin/aws")).unwrap(), b"two");
+        let state = load_state(root);
+        assert_eq!(state.tools["aws-cli"].install_root, None);
     }
 }

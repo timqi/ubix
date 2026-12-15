@@ -77,6 +77,12 @@ pub struct ToolRecord {
 
     pub install_paths: Vec<PathBuf>,
 
+    /// The kept archive tree (`keep_tree`) the `install_paths` symlinks point
+    /// into, removed with the tool. Additive optional field — schema_version
+    /// stays 1.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub install_root: Option<PathBuf>,
+
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub sha256: Option<String>,
 
@@ -243,6 +249,7 @@ mod tests {
             resolved_asset: Some("eza_x86_64-unknown-linux-musl.tar.gz".into()),
             module: None,
             install_paths: vec![PathBuf::from("/home/qiqi/.local/bin/eza")],
+            install_root: None,
             sha256: Some("abc".into()),
             installed_at: Some("2026-07-02T08:45:00Z".into()),
             updated_at: Some("2026-07-02T08:45:00Z".into()),

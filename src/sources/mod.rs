@@ -103,8 +103,9 @@ impl SourceKind {
             ),
             SourceKind::Url => (
                 "built-in download (fixed or templated URL)",
-                "download an archive/binary URL; optional {version}/{os}/{arch} \
-                 placeholders with version from a pin or version_source",
+                "download an archive/binary URL; optional {version}/{tag}/{os}/{arch} \
+                 placeholders with version from a pin or version_source; \
+                 keep_tree keeps an archive dir and links its exes",
                 "url:https://host/{version}/{os}-{arch}/bin",
                 "~/.local/bin",
             ),
@@ -310,6 +311,8 @@ pub struct InstallOutcome {
     pub installed_version: String,
     pub resolved_asset: Option<String>,
     pub install_paths: Vec<std::path::PathBuf>,
+    /// Kept archive tree backing `install_paths` (url `keep_tree`), else `None`.
+    pub install_root: Option<std::path::PathBuf>,
     pub sha256: Option<String>,
 }
 
@@ -322,18 +325,67 @@ pub trait Source {
     fn install(&self, tool: &ToolConfig, runner: &dyn CommandRunner) -> Result<InstallOutcome>;
 }
 
+/// Directory under the data dir holding each `keep_tree` tool's kept archive
+/// trees (`<data_dir>/trees/<name>`).
+pub const TREES_DIR: &str = "trees";
+
 /// Unlink a record's tracked files directly (safe: they are ubix-tracked).
 /// Used for file-based sources (github/gitlab/url/go) whose removal is just an
 /// unlink. Tool-managed sources (uv/cargo/npm) are handled by the CLI via their
 /// own uninstall commands.
 pub fn unlink_tracked(record: &ToolRecord) -> Result<()> {
     for p in &record.install_paths {
-        if p.exists() {
+        // `symlink_metadata`, not `exists`: a `keep_tree` link whose tree is
+        // already gone is dangling but still ours to remove.
+        if p.symlink_metadata().is_ok() {
             std::fs::remove_file(p)
                 .map_err(|e| anyhow::anyhow!("removing {}: {e}", p.display()))?;
         }
     }
+    if let Some(root) = &record.install_root {
+        remove_tree_root(root)?;
+    }
     Ok(())
+}
+
+/// Delete a record's `install_root` — only ever a `<data_dir>/trees/<name>`
+/// dir, whatever state says.
+fn remove_tree_root(root: &std::path::Path) -> Result<()> {
+    let is_tree = root.parent().and_then(|p| p.file_name()) == Some(TREES_DIR.as_ref());
+    if !is_tree {
+        bail!("refusing to delete {}: not a ubix tree directory", root.display());
+    }
+    if root.symlink_metadata().is_ok() {
+        std::fs::remove_dir_all(root)
+            .map_err(|e| anyhow::anyhow!("removing {}: {e}", root.display()))?;
+    }
+    Ok(())
+}
+
+/// After `new` replaced `old` in the SAVED state (any source): drop what
+/// `old`'s kept tree leaves behind — its links `new` no longer tracks (only
+/// symlinks pointing into that tree), and the tree itself unless `new` keeps
+/// the same root (`keep_tree` dropped, source switched). Runs after the save so
+/// state never names a deleted tree; best-effort, a leftover only costs disk.
+pub fn retire_replaced_tree(old: Option<&ToolRecord>, new: &ToolRecord) {
+    let Some(root) = old.and_then(|o| o.install_root.as_ref()) else {
+        return;
+    };
+    let canon = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
+    for p in old.into_iter().flat_map(|o| &o.install_paths) {
+        let into_tree = std::fs::read_link(p)
+            .is_ok_and(|t| t.starts_with(&canon) || t.starts_with(root));
+        if into_tree && !new.install_paths.contains(p) {
+            if let Err(e) = std::fs::remove_file(p) {
+                crate::step!("warning: could not remove old link {}: {e}", p.display());
+            }
+        }
+    }
+    if new.install_root.as_ref() != Some(root) {
+        if let Err(e) = remove_tree_root(root) {
+            crate::step!("warning: could not remove old tree: {e:#}");
+        }
+    }
 }
 
 #[cfg(test)]

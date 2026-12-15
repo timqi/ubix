@@ -89,6 +89,7 @@ pub fn install(
         installed_version: result.version.unwrap_or_else(|| "latest".to_string()),
         resolved_asset: None,
         install_paths: result.install_paths,
+        install_root: None,
         sha256: Some(result.sha256),
     })
 }

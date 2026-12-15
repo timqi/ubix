@@ -90,6 +90,7 @@ pub fn install(
         installed_version: tool.version.clone().unwrap_or_else(|| "latest".into()),
         resolved_asset: None,
         install_paths,
+        install_root: None,
         sha256: None,
     })
 }

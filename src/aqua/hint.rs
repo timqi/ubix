@@ -20,14 +20,24 @@ const ARCH_TOKENS: &[&str] = &[
 ];
 
 /// Translate aqua Go-template tokens to ubix template tokens (`{version}`,
-/// `{os}`, `{arch}`). `trimV`/`trimPrefix` wrappers collapse to `{version}`
-/// since ubix strips a leading `v` itself. Unknown `{{…}}` are left untouched so
-/// the hint still shows the user what needs hand-editing.
-fn to_ubix_template(s: &str) -> String {
+/// `{tag}`, `{os}`, `{arch}`). `trimV` collapses to `{version}` (ubix strips a
+/// leading `v` itself). A bare `{{.Version}}` is the tag verbatim in aqua: under
+/// `github_tag` (`raw_tag`) it maps to `{tag}` so a `v`-prefixed tag still
+/// renders as-is; otherwise it stays `{version}` (unchanged releases behavior).
+/// Unknown `{{…}}` are left untouched so the hint still shows the user what
+/// needs hand-editing.
+fn to_ubix_template(s: &str, raw_tag: bool) -> String {
+    let version = if raw_tag { "{tag}" } else { "{version}" };
     s.replace("{{trimV .Version}}", "{version}")
-        .replace("{{.Version}}", "{version}")
+        .replace("{{.Version}}", version)
         .replace("{{.OS}}", "{os}")
         .replace("{{.Arch}}", "{arch}")
+}
+
+/// Whether the package discovers versions from GitHub tags (aqua
+/// `version_source: github_tag`) rather than Releases.
+fn uses_github_tag(pkg: &Package) -> bool {
+    pkg.version_source.as_deref() == Some("github_tag")
 }
 
 /// The http fields extracted (base ⊕ chosen branch) for the hint.
@@ -39,6 +49,11 @@ struct HttpFields {
     /// True when some `files[].src` basename differs from its `name` — that needs
     /// a `rename` the `url:` synth can't express, so auto-synth bails to the hint.
     needs_rename: bool,
+    /// For a [`KEEP_TREE_PACKAGES`] package: the directory shared by every
+    /// `files[].src` (e.g. `aws/dist`), whose binaries need the runtime tree
+    /// around them, kept intact via `keep_tree`. Paired with each file's `src`
+    /// relative to that directory (the exes).
+    tree_dir: Option<(String, Vec<String>)>,
     arch_replace: BTreeMap<String, String>,
     os_replace: BTreeMap<String, String>,
     version_source: Option<String>,
@@ -79,12 +94,46 @@ fn drop_aliases(entries: Vec<FileEntry>) -> Vec<FileEntry> {
 
 /// Find a musl download URL among platform overrides (an override whose `url`
 /// mentions `musl`). Returns the ubix-templated form.
-fn musl_url(overrides: &[PlatformOverride]) -> Option<String> {
+fn musl_url(overrides: &[PlatformOverride], raw_tag: bool) -> Option<String> {
     overrides
         .iter()
         .filter_map(|o| o.url.as_deref())
         .find(|u| u.contains("musl"))
-        .map(to_ubix_template)
+        .map(|u| to_ubix_template(u, raw_tag))
+}
+
+/// aqua packages whose binaries only run beside their bundled runtime (aws-cli
+/// ships libpython next to `aws`), synthesized with `keep_tree`. An allowlist,
+/// not a heuristic: a shared `src` directory may be templated (helm's
+/// `{{.OS}}-{{.Arch}}`) or a `bin/` whose runtime lives in siblings, so other
+/// packages keep the plain basename copy.
+const KEEP_TREE_PACKAGES: &[&str] = &["aws/aws-cli"];
+
+/// The deepest directory containing every entry's `src` (`aws/dist/aws` +
+/// `aws/dist/aws_completer` → `aws/dist`) plus each `src` relative to it, or
+/// `None` when some entry has no `src`, sits at the archive root, the paths
+/// share no directory, or a path is still an aqua template (`{{…}}`).
+fn common_src_dir(entries: &[FileEntry]) -> Option<(String, Vec<String>)> {
+    let paths: Vec<Vec<&str>> = entries
+        .iter()
+        .filter(|f| f.name.is_some()) // nameless entries are ignored downstream
+        .map(|f| {
+            let src = f.src.as_deref().filter(|s| !s.contains("{{"))?;
+            Some(src.split('/').filter(|p| !p.is_empty() && *p != ".").collect())
+        })
+        .collect::<Option<_>>()?;
+    let mut common: Option<&[&str]> = None;
+    for p in &paths {
+        let dir = &p[..p.len().saturating_sub(1)]; // drop the file itself
+        let n = match common {
+            None => dir.len(),
+            Some(c) => c.iter().zip(dir).take_while(|(a, b)| a == b).count(),
+        };
+        common = Some(&dir[..n]);
+    }
+    let common = common.filter(|c| !c.is_empty() && !c.contains(&".."))?;
+    let rels = paths.iter().map(|p| p[common.len()..].join("/")).collect();
+    Some((common.join("/"), rels))
 }
 
 /// Extract the http fields, applying base then the winning branch. We pick the
@@ -135,12 +184,23 @@ fn extract(pkg: &Package) -> HttpFields {
     // up in `--exes` (where install would fail to find them in the asset).
     let file_entries = drop_aliases(files.unwrap_or_default());
     let needs_rename = file_entries.iter().any(file_needs_rename);
+    let id = format!(
+        "{}/{}",
+        pkg.repo_owner.as_deref().unwrap_or_default(),
+        pkg.repo_name.as_deref().unwrap_or_default()
+    );
+    let tree_dir = KEEP_TREE_PACKAGES
+        .contains(&id.as_str())
+        .then(|| common_src_dir(&file_entries))
+        .flatten();
+    let raw_tag = uses_github_tag(pkg);
 
     HttpFields {
-        url: url.as_deref().map(to_ubix_template),
-        url_musl: musl_url(&overrides),
+        url: url.as_deref().map(|u| to_ubix_template(u, raw_tag)),
+        url_musl: musl_url(&overrides, raw_tag),
         files: file_entries.into_iter().filter_map(|f| f.name).collect(),
         needs_rename,
+        tree_dir,
         arch_replace,
         os_replace,
         version_source: pkg.version_source.clone(),
@@ -201,7 +261,12 @@ pub fn synth_url_config(
         || !f.os_replace.is_empty();
 
     let mut tool = ToolConfig::from_spec(format!("url:{url}"));
-    match f.files.as_slice() {
+    // Under `keep_tree` the exes are paths inside the kept directory.
+    let exes = match &f.tree_dir {
+        Some((_, rels)) => rels.as_slice(),
+        None => f.files.as_slice(),
+    };
+    match exes {
         [] => {}
         [one] => tool.exe = Some(one.clone()),
         many => tool.exes = Some(many.to_vec()),
@@ -216,17 +281,20 @@ pub fn synth_url_config(
         tool.os_replace = Some(f.os_replace);
     }
     tool.url_musl = f.url_musl;
+    tool.keep_tree = f.tree_dir.map(|(dir, _)| dir);
 
     Some((name, tool))
 }
 
 /// Map aqua's `version_source` to a ubix `--version-source` value. aqua uses
-/// `github_tag`/`github_release` (implicitly against repo_owner/repo_name), which
-/// ubix expresses as `github:owner/repo`. Anything already namespaced (contains
-/// `:`) passes through.
+/// `github_tag`/`github_release` (implicitly against repo_owner/repo_name):
+/// `github_tag` → `github_tag:owner/repo` (latest tag — some repos, e.g.
+/// aws/aws-cli, publish no Releases), anything else → `github:owner/repo`
+/// (latest Release). Anything already namespaced (contains `:`) passes through.
 fn version_source_arg(raw: Option<&str>, owner: &str, repo: &str) -> String {
     match raw {
         Some(v) if v.contains(':') => v.to_string(),
+        Some("github_tag") => format!("{}{owner}/{repo}", crate::sources::template::GITHUB_TAG_PREFIX),
         _ => format!("github:{owner}/{repo}"),
     }
 }
@@ -284,7 +352,12 @@ pub fn http_hint(pkg: &Package, owner: &str, repo: &str) -> String {
         cmd.push_str(&format!("  --url-musl '{m}' \\\n"));
     }
     // Drop the trailing ` \` continuation on the last line.
-    let cmd = cmd.trim_end().trim_end_matches('\\').trim_end().to_string();
+    let mut cmd = cmd.trim_end().trim_end_matches('\\').trim_end().to_string();
+    if let Some((dir, _)) = &f.tree_dir {
+        cmd.push_str(&format!(
+            "\n# then `ubix edit`: set keep_tree = \"{dir}\" (exes relative to it)"
+        ));
+    }
 
     format!(
         "`{owner}/{repo}` is an aqua `type: http` package (binary on a templated URL, \
@@ -341,7 +414,7 @@ packages:
         ), "{hint}");
         assert!(hint.contains("--name claude"), "{hint}");
         assert!(hint.contains("--exe claude"), "{hint}");
-        assert!(hint.contains("--version-source github:anthropics/claude-code"), "{hint}");
+        assert!(hint.contains("--version-source github_tag:anthropics/claude-code"), "{hint}");
         assert!(hint.contains("--arch-replace amd64=x64"), "{hint}");
         assert!(hint.contains(
             "--url-musl 'https://storage.googleapis.com/x/claude-code-releases/{version}/{os}-{arch}-musl/claude'"
@@ -377,7 +450,7 @@ packages:
             "url:https://storage.googleapis.com/x/claude-code-releases/{version}/{os}-{arch}/claude"
         );
         assert_eq!(tool.exe.as_deref(), Some("claude"));
-        assert_eq!(tool.version_source.as_deref(), Some("github:anthropics/claude-code"));
+        assert_eq!(tool.version_source.as_deref(), Some("github_tag:anthropics/claude-code"));
         assert_eq!(tool.arch_replace.as_ref().unwrap()["amd64"], "x64");
         assert_eq!(
             tool.url_musl.as_deref(),
@@ -474,6 +547,41 @@ packages:
         let (name, tool) = synth_url_config(&pkg, "o", "r", None).unwrap();
         assert_eq!(name, "tool");
         assert_eq!(tool.exe.as_deref(), Some("tool"));
+        // Not allowlisted → plain basename copy, no `keep_tree`.
+        assert_eq!(tool.keep_tree, None);
+    }
+
+    #[test]
+    fn keep_tree_only_for_allowlisted_packages() {
+        // helm (templated shared dir) and pulsar (`<versioned>/bin`) shapes: a
+        // shared `src` dir must not become `keep_tree` (the raw `{{…}}` never
+        // matches the archive) — they keep the basename copy, exes by name.
+        let cases: [(&str, &[&str]); 3] = [
+            ("{{.OS}}-{{.Arch}}", &["helm"]),
+            ("apache-pulsar-{{trimV .Version}}/bin", &["pulsar", "pulsar-admin"]),
+            ("sdk/bin", &["gcloud", "gsutil"]),
+        ];
+        for (dir, names) in cases {
+            let entries: String = names
+                .iter()
+                .map(|n| format!("      - name: {n}\n        src: \"{dir}/{n}\"\n"))
+                .collect();
+            let pkg = parse(&format!(
+                "packages:\n  - type: http\n    repo_owner: o\n    repo_name: r\n    \
+                 url: https://h/{{{{.Version}}}}/{{{{.OS}}}}-{{{{.Arch}}}}.tar.gz\n    \
+                 files:\n{entries}"
+            ));
+            let (_, tool) = synth_url_config(&pkg, "o", "r", None).unwrap();
+            assert_eq!(tool.keep_tree, None, "{dir}");
+            match names {
+                [one] => assert_eq!(tool.exe.as_deref(), Some(*one)),
+                many => assert_eq!(
+                    tool.exes,
+                    Some(many.iter().map(|s| s.to_string()).collect())
+                ),
+            }
+            assert!(!http_hint(&pkg, "o", "r").contains("keep_tree"), "{dir}");
+        }
     }
 
     #[test]
@@ -493,6 +601,63 @@ packages:
 "#,
         );
         assert!(synth_url_config(&pkg, "o", "r", None).is_none());
+    }
+
+    const AWS: &str = include_str!("../../tests/fixtures/aqua/aws_aws-cli.yaml");
+
+    #[test]
+    fn aws_cli_synthesizes_tag_url_with_kept_tree() {
+        let pkg = parse(AWS);
+        let (name, tool) = synth_url_config(&pkg, "aws", "aws-cli", None).unwrap();
+        assert_eq!(name, "aws-cli");
+        // github_tag: raw tag in the URL, latest from the tags API.
+        assert_eq!(tool.spec, "url:https://awscli.amazonaws.com/awscli-exe-{os}-{arch}-{tag}.zip");
+        assert_eq!(tool.version_source.as_deref(), Some("github_tag:aws/aws-cli"));
+        // The binaries need their bundled runtime (libpython…): keep aws/dist.
+        assert_eq!(tool.keep_tree.as_deref(), Some("aws/dist"));
+        assert_eq!(tool.exes, Some(vec!["aws".to_string(), "aws_completer".to_string()]));
+        assert_eq!(tool.arch_replace.as_ref().unwrap()["amd64"], "x86_64");
+        assert_eq!(tool.arch_replace.as_ref().unwrap()["arm64"], "aarch64");
+        let hint = http_hint(&pkg, "aws", "aws-cli");
+        assert!(hint.contains("keep_tree = \"aws/dist\""), "{hint}");
+    }
+
+    #[test]
+    fn release_version_source_keeps_version_token() {
+        // Not github_tag → unchanged: `{{.Version}}` → `{version}`, `github:`.
+        let pkg = parse(
+            r#"
+packages:
+  - type: http
+    repo_owner: o
+    repo_name: r
+    url: https://h/{{.Version}}/{{.OS}}-{{.Arch}}/r
+    files:
+      - name: r
+"#,
+        );
+        let (_, tool) = synth_url_config(&pkg, "o", "r", None).unwrap();
+        assert_eq!(tool.spec, "url:https://h/{version}/{os}-{arch}/r");
+        assert_eq!(tool.version_source.as_deref(), Some("github:o/r"));
+        assert_eq!(tool.keep_tree, None);
+    }
+
+    #[test]
+    fn common_src_dir_and_relative_exes() {
+        let e = |name: &str, src: Option<&str>| FileEntry {
+            name: Some(name.into()),
+            src: src.map(Into::into),
+        };
+        assert_eq!(
+            common_src_dir(&[e("a", Some("pkg/dist/bin/a")), e("b", Some("./pkg/dist/b"))]),
+            Some(("pkg/dist".to_string(), vec!["bin/a".to_string(), "b".to_string()]))
+        );
+        // Root-level member, a missing src, or no shared dir → plain copy.
+        assert_eq!(common_src_dir(&[e("a", Some("a"))]), None);
+        assert_eq!(common_src_dir(&[e("a", Some("d/a")), e("b", None)]), None);
+        assert_eq!(common_src_dir(&[e("a", Some("x/a")), e("b", Some("y/b"))]), None);
+        // A still-templated path can't name an archive dir.
+        assert_eq!(common_src_dir(&[e("helm", Some("{{.OS}}-{{.Arch}}/helm"))]), None);
     }
 
     #[test]

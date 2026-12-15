@@ -319,6 +319,7 @@ mod tests {
             resolved_asset: None,
             module: None,
             install_paths: paths.iter().map(PathBuf::from).collect(),
+            install_root: None,
             sha256: None,
             installed_at: Some("2026-07-02T08:45:00Z".into()),
             updated_at: Some("2026-07-03T08:45:00Z".into()),

@@ -40,7 +40,7 @@ lto, strip, panic=abort).
   version → render → download → extract); a fixed URL is just the degenerate
   template (no placeholders → version "url" sentinel, no render, plus sidecar
   checksum discovery). `template.rs` holds the render/version-resolution helpers
-  it calls (`is_templated`/`resolve_version`/`render_url`/`latest`), NOT an
+  it calls (`is_templated`/`resolve_tag`/`render_url`/`latest`), NOT an
   install path. `template:`/`http:` are back-compat spec aliases for `url:`.
 - `engine.rs` — `ReleaseEngine` trait + `UbiEngine` (drives ubi on a
   current-thread tokio runtime) + `atomic_install` / `sha256_*`.

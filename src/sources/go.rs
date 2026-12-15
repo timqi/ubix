@@ -87,6 +87,7 @@ pub fn install(
         installed_version: version,
         resolved_asset: None,
         install_paths: vec![install_dir.join(bin)],
+        install_root: None,
         sha256: None,
     })
 }

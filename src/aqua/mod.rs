@@ -137,6 +137,9 @@ pub fn generate_snippet(name: &str, tool: &ToolConfig) -> String {
     if let Some(m) = &tool.url_musl {
         out.push_str(&format!("url_musl = \"{m}\"\n"));
     }
+    if let Some(k) = &tool.keep_tree {
+        out.push_str(&format!("keep_tree = \"{k}\"\n"));
+    }
     if let Some(PlatformString::PerPlatform(map)) = &tool.matching {
         out.push_str(&format!("[tools.{name}.matching]\n"));
         for (k, v) in map {
@@ -270,9 +273,26 @@ packages:
         let http = MockHttp::new().with_text(&registry::pkg_url("x", "y"), yaml);
         let (name, tool) = resolve_package(&http, "x", "y", None).unwrap();
         assert_eq!(name, "y");
-        assert_eq!(tool.spec, "url:https://example.com/{version}/{os}-{arch}/y");
+        // github_tag: aqua's bare `{{.Version}}` is the raw tag → `{tag}`, and the
+        // version comes from the tags API (`github_tag:`), not releases/latest.
+        assert_eq!(tool.spec, "url:https://example.com/{tag}/{os}-{arch}/y");
         assert_eq!(tool.exe.as_deref(), Some("y"));
-        assert_eq!(tool.version_source.as_deref(), Some("github:x/y"));
+        assert_eq!(tool.version_source.as_deref(), Some("github_tag:x/y"));
+    }
+
+    #[test]
+    fn aws_cli_resolves_to_kept_tree_url_config() {
+        // aws/aws-cli publishes no GitHub Releases: nothing but registry.yaml is
+        // canned, so synth must not touch releases/latest.
+        let yaml = include_str!("../../tests/fixtures/aqua/aws_aws-cli.yaml");
+        let http = MockHttp::new().with_text(&registry::pkg_url("aws", "aws-cli"), yaml);
+        let (name, tool) = resolve_package(&http, "aws", "aws-cli", None).unwrap();
+        assert_eq!(name, "aws-cli");
+        assert_eq!(tool.keep_tree.as_deref(), Some("aws/dist"));
+        assert_eq!(tool.version_source.as_deref(), Some("github_tag:aws/aws-cli"));
+        let snippet = generate_snippet(&name, &tool);
+        let cfg: crate::config::Config = toml::from_str(&snippet).unwrap();
+        assert_eq!(cfg.tools["aws-cli"], tool, "{snippet}");
     }
 
     #[test]
@@ -296,7 +316,7 @@ packages:
         let msg = err.to_string();
         // Degrades to the manual `ubix add 'url:…'` hint (not an auto-install).
         assert!(msg.contains("ubix add 'url:"), "{msg}");
-        assert!(msg.contains("--version-source github:x/y"), "{msg}");
+        assert!(msg.contains("--version-source github_tag:x/y"), "{msg}");
     }
 
     #[test]

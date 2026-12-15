@@ -1,7 +1,7 @@
 //! Templating helpers for the `url` source. A `url:` locator is a URL that MAY
-//! contain `{version}`/`{os}`/`{arch}` placeholders; a plain URL is just the
+//! contain `{version}`/`{tag}`/`{os}`/`{arch}` placeholders; a plain URL is just the
 //! degenerate template with no placeholders. This module holds the render +
-//! version-resolution helpers (`is_templated`, `resolve_version`, `render_url`,
+//! version-resolution helpers (`is_templated`, `resolve_tag`, `render_url`,
 //! `resolve_and_render`, `latest`); the actual install/download lives in
 //! `url.rs`, which calls [`resolve_and_render`] for templated tools and
 //! dispatches via [`is_templated`]. Canonical templated case: claude-code
@@ -18,9 +18,12 @@ use crate::platform;
 use crate::runner::CommandRunner;
 use crate::sources::{parse_spec, SourceKind};
 
-/// Render a URL template, substituting `{version}`, `{os}`, `{arch}`. `os`/`arch`
-/// are the effective (post-replace) tokens. Any other `{token}` → error.
-pub fn render_template(template: &str, version: &str, os: &str, arch: &str) -> Result<String> {
+/// Render a URL template, substituting `{version}` (leading `v` stripped),
+/// `{tag}` (the resolved tag verbatim, e.g. aqua's `{{.Version}}` under
+/// `github_tag`), `{os}`, `{arch}`. `os`/`arch` are the effective (post-replace)
+/// tokens. Any other `{token}` → error.
+pub fn render_template(template: &str, tag: &str, os: &str, arch: &str) -> Result<String> {
+    let version = strip_leading_v(tag);
     let mut out = String::with_capacity(template.len());
     let mut rest = template;
     while let Some(start) = rest.find('{') {
@@ -32,11 +35,12 @@ pub fn render_template(template: &str, version: &str, os: &str, arch: &str) -> R
         let var = &after[..end];
         let sub = match var {
             "version" => version,
+            "tag" => tag,
             "os" => os,
             "arch" => arch,
             other => bail!(
                 "unknown template variable `{{{other}}}` in `{template}` \
-                 (supported: version, os, arch)"
+                 (supported: version, tag, os, arch)"
             ),
         };
         out.push_str(sub);
@@ -89,31 +93,36 @@ pub fn render_os_arch(
     Ok(out)
 }
 
-/// Resolve the `{version}` value for an http tool (§ priority: pin > discovery).
+/// Resolve the raw tag for an http tool (§ priority: pin > discovery); `{tag}`
+/// renders it verbatim, `{version}` with one leading `v` stripped:
 ///
-/// * `tag` or `version` field set → use it (a pin), stripping one leading `v`.
-/// * else `version_source = "github:owner/repo"` → query latest and strip `v`.
+/// * `tag` or `version` field set → use it verbatim (a pin).
+/// * else `version_source` → query its latest tag/version.
 /// * else → error.
-pub fn resolve_version(
-    tool: &ToolConfig,
-    http: &dyn HttpClient,
-) -> Result<String> {
+pub fn resolve_tag(tool: &ToolConfig, http: &dyn HttpClient) -> Result<String> {
     if let Some(pin) = tool.tag.as_deref().or(tool.version.as_deref()) {
-        return Ok(strip_leading_v(pin).to_string());
+        return Ok(pin.to_string());
     }
     let Some(vs) = tool.version_source.as_deref() else {
         bail!("template source requires `version` or `version_source`");
     };
     crate::step!("resolving version via {vs}");
     let latest = query_version_source(vs, http)?;
-    let version = strip_leading_v(&latest).to_string();
-    crate::step!("latest = {version}");
-    Ok(version)
+    crate::step!("latest = {latest}");
+    Ok(latest)
 }
 
-/// Query a `version_source` for its latest version. Currently supports
-/// `github:owner/repo` (reusing the outdated GitHub-releases path).
+/// `version_source` prefix selecting a repo's latest GitHub TAG (aqua
+/// `version_source: github_tag`) instead of its latest Release.
+pub const GITHUB_TAG_PREFIX: &str = "github_tag:";
+
+/// Query a `version_source` for its latest version (verbatim, `v` kept).
+/// Supports `github:owner/repo` / `gitlab:…` (latest Release) and
+/// `github_tag:owner/repo` (highest stable tag, for repos without Releases).
 fn query_version_source(version_source: &str, http: &dyn HttpClient) -> Result<String> {
+    if let Some(locator) = version_source.strip_prefix(GITHUB_TAG_PREFIX) {
+        return outdated::github_latest_tag(http, locator.trim());
+    }
     let parsed = parse_spec(version_source, SourceKind::Github)
         .with_context(|| format!("invalid version_source `{version_source}`"))?;
     match parsed.source {
@@ -127,7 +136,7 @@ fn query_version_source(version_source: &str, http: &dyn HttpClient) -> Result<S
         }
         other => bail!(
             "version_source `{version_source}` uses unsupported source `{other}:` \
-             (use github:owner/repo)"
+             (use github:owner/repo or github_tag:owner/repo)"
         ),
     }
 }
@@ -149,12 +158,12 @@ pub fn select_template<'a>(
     }
 }
 
-/// Render the full download URL for an http tool: resolve version, pick the
-/// libc template, apply os/arch replacements, and substitute.
+/// Render the full download URL for an http tool from its resolved raw `tag`:
+/// pick the libc template, apply os/arch replacements, and substitute.
 pub fn render_url(
     tool: &ToolConfig,
     primary_template: &str,
-    version: &str,
+    tag: &str,
     goos: &str,
     goarch: &str,
     is_musl: bool,
@@ -162,7 +171,7 @@ pub fn render_url(
     let template = select_template(primary_template, tool.url_musl.as_deref(), is_musl);
     let os = apply_replace(goos, tool.os_replace.as_ref());
     let arch = apply_replace(goarch, tool.arch_replace.as_ref());
-    render_template(template, version, &os, &arch)
+    render_template(template, tag, &os, &arch)
 }
 
 /// Whether a `url` tool needs the templated path: the URL carries a
@@ -187,21 +196,21 @@ pub fn resolve_and_render(
     runner: &dyn CommandRunner,
     locator: &str,
 ) -> Result<(String, String)> {
-    let version = resolve_version(tool, http)?;
+    let tag = resolve_tag(tool, http)?;
     let is_musl = platform::is_musl(runner);
     let url = render_url(
         tool,
         locator,
-        &version,
+        &tag,
         platform::goos(),
         platform::goarch(),
         is_musl,
     )?;
-    Ok((version, url))
+    Ok((strip_leading_v(&tag).to_string(), url))
 }
 
 /// Latest version for `outdated` (§7.1). A `version`/`tag` pin is the latest by
-/// definition (mirrors [`resolve_version`]'s priority) so pinned tools never show
+/// definition (mirrors [`resolve_tag`]'s priority) so pinned tools never show
 /// as perpetually outdated; otherwise query `version_source`, else n/a.
 pub fn latest(tool: &ToolConfig, http: &dyn HttpClient) -> Result<Latest> {
     if let Some(pin) = tool.tag.as_deref().or(tool.version.as_deref()) {
@@ -236,6 +245,27 @@ mod tests {
             render_template("https://h/{version}/{os}-{arch}/bin", "1.2.3", "linux", "x64").unwrap(),
             "https://h/1.2.3/linux-x64/bin"
         );
+    }
+
+    #[test]
+    fn render_tag_keeps_raw_tag_version_strips_v() {
+        assert_eq!(
+            render_template("https://h/{tag}/{version}", "v1.2.3", "linux", "x64").unwrap(),
+            "https://h/v1.2.3/1.2.3"
+        );
+    }
+
+    #[test]
+    fn version_source_github_tag_queries_tags_not_releases() {
+        // aws/aws-cli: releases/latest 404s (not canned) — only the tags API answers.
+        let mut tool = ToolConfig::from_spec("url:https://h/{tag}/aws.zip");
+        tool.version_source = Some("github_tag:aws/aws-cli".into());
+        let http = MockHttp::new().with_text(
+            "https://api.github.com/repos/aws/aws-cli/tags?per_page=100",
+            r#"[{"name":"2.44.0-credsd-preview"},{"name":"2.44.0"},{"name":"2.43.7"}]"#,
+        );
+        assert_eq!(resolve_tag(&tool, &http).unwrap(), "2.44.0");
+        assert_eq!(latest(&tool, &http).unwrap(), Latest::Version("2.44.0".into()));
     }
 
     #[test]
@@ -291,7 +321,7 @@ mod tests {
         tool.version_source = Some("github:owner/repo".into());
         // No HTTP call needed since pin wins.
         let http = MockHttp::new();
-        assert_eq!(resolve_version(&tool, &http).unwrap(), "2.0.0");
+        assert_eq!(resolve_tag(&tool, &http).unwrap(), "2.0.0");
     }
 
     #[test]
@@ -299,7 +329,9 @@ mod tests {
         let mut tool = ToolConfig::from_spec("template:https://h/{version}/bin");
         tool.tag = Some("v1.5.0".into());
         let http = MockHttp::new();
-        assert_eq!(resolve_version(&tool, &http).unwrap(), "1.5.0");
+        let runner = MockRunner::new();
+        let (version, url) = resolve_and_render(&tool, &http, &runner, "https://h/{version}/bin").unwrap();
+        assert_eq!((version.as_str(), url.as_str()), ("1.5.0", "https://h/1.5.0/bin"));
     }
 
     #[test]
@@ -310,14 +342,15 @@ mod tests {
             "https://api.github.com/repos/anthropics/claude-code/releases/latest",
             r#"{"tag_name":"v1.0.88"}"#,
         );
-        assert_eq!(resolve_version(&tool, &http).unwrap(), "1.0.88");
+        assert_eq!(resolve_tag(&tool, &http).unwrap(), "v1.0.88");
+        assert_eq!(latest(&tool, &http).unwrap(), Latest::Version("1.0.88".into()));
     }
 
     #[test]
     fn error_when_neither_version_nor_source() {
         let tool = ToolConfig::from_spec("template:https://h/{version}/bin");
         let http = MockHttp::new();
-        let err = resolve_version(&tool, &http).unwrap_err();
+        let err = resolve_tag(&tool, &http).unwrap_err();
         assert!(err.to_string().contains("requires `version` or `version_source`"), "{err}");
     }
 
@@ -330,7 +363,7 @@ mod tests {
         let http = MockHttp::new().with_bytes(url, b"bin".to_vec());
         let runner = MockRunner::new();
         let dir = tempfile::tempdir().unwrap();
-        let out = crate::sources::url::install(&tool, &http, &runner, dir.path(), "tool").unwrap();
+        let out = crate::sources::url::install(&tool, &http, &runner, dir.path(), &dir.path().join("trees").join("tool"), "tool").unwrap();
         assert_eq!(out.installed_version, "1.0.0");
         assert_eq!(out.install_paths, vec![dir.path().join("tool")]);
     }
@@ -369,7 +402,7 @@ mod tests {
         let runner = MockRunner::new();
         let dir = tempfile::tempdir().unwrap();
 
-        let out = crate::sources::url::install(&tool, &http, &runner, dir.path(), "claude").unwrap();
+        let out = crate::sources::url::install(&tool, &http, &runner, dir.path(), &dir.path().join("trees").join("claude"), "claude").unwrap();
         assert_eq!(out.installed_version, "1.0.88");
         assert_eq!(out.resolved_asset.as_deref(), Some("claude"));
         assert_eq!(out.install_paths, vec![dir.path().join("claude")]);

@@ -2,7 +2,7 @@
 //! `HttpClient` seam and the response parsing is a pure function, so all of it
 //! is unit-tested with fixtures and no network.
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 
 use crate::http::HttpClient;
@@ -201,6 +201,53 @@ pub fn github_release_asset_names(http: &dyn HttpClient, locator: &str) -> Resul
 }
 
 #[derive(Deserialize)]
+struct GithubTag {
+    name: String,
+}
+
+/// Latest tag of a GitHub repo from its `tags` API — for repos that tag versions
+/// without publishing Releases (aqua `version_source: github_tag`, e.g.
+/// aws/aws-cli, whose `releases/latest` 404s). `locator` is `owner/repo`.
+pub fn github_latest_tag(http: &dyn HttpClient, locator: &str) -> Result<String> {
+    let url = format!("https://api.github.com/repos/{locator}/tags?per_page=100");
+    let body = http.get_text(&url)?;
+    parse_github_tags(&body).with_context(|| format!("picking the latest tag of {locator}"))
+}
+
+/// Pick the latest tag from a GitHub `tags` page: the highest STABLE version
+/// (optional leading `v`, dot-separated numeric parts, no `-pre`/`+build`
+/// suffix, e.g. skips `2.44.0-credsd-preview`). Only the first page (100 tags)
+/// is read: GitHub's tag order is undocumented but in practice puts recent
+/// version tags first. No stable version tag among them (`go1.25.3`,
+/// `jq-1.7`, `weekly.…`) is an error here rather than a guessed tag that 404s
+/// at download; aqua's `version_filter` is not applied. The tag is returned
+/// verbatim (no `v` stripping).
+pub fn parse_github_tags(body: &str) -> Result<String> {
+    let tags: Vec<GithubTag> = serde_json::from_str(body).context("parsing GitHub tags JSON")?;
+    if tags.is_empty() {
+        bail!("repository has no tags");
+    }
+    tags.iter()
+        .filter_map(|t| stable_version_key(&t.name).map(|k| (k, &t.name)))
+        .max_by(|a, b| a.0.cmp(&b.0))
+        .map(|(_, name)| name.clone())
+        .with_context(|| {
+            format!(
+                "no stable version tag (like `1.2.3` or `v1.2.3`) among the latest {} tags \
+                 (first: `{}`); pin `version` instead",
+                tags.len(),
+                tags[0].name
+            )
+        })
+}
+
+/// Numeric sort key of a stable version tag (`v1.2.3` / `2.44.0`), or `None`.
+fn stable_version_key(tag: &str) -> Option<Vec<u64>> {
+    let core = tag.strip_prefix('v').unwrap_or(tag);
+    core.split('.').map(|p| p.parse::<u64>().ok()).collect()
+}
+
+#[derive(Deserialize)]
 struct GitlabRelease {
     tag_name: String,
 }
@@ -280,6 +327,36 @@ mod tests {
             parse_github(r#"{"tag_name":"v0.18.21","name":"eza"}"#).unwrap(),
             "v0.18.21"
         );
+    }
+
+    #[test]
+    fn github_tags_pick_highest_stable() {
+        // Prerelease tags are skipped even when listed first; versions compare
+        // numerically (2.44.0 > 2.9.9), and the tag comes back verbatim.
+        let body = r#"[{"name":"2.45.0-credsd-preview"},{"name":"2.9.9"},
+                       {"name":"2.44.0"},{"name":"1.99.0"},{"name":"nightly"}]"#;
+        assert_eq!(parse_github_tags(body).unwrap(), "2.44.0");
+        let body = r#"[{"name":"v1.10.0"},{"name":"v1.9.0"}]"#;
+        assert_eq!(parse_github_tags(body).unwrap(), "v1.10.0");
+    }
+
+    #[test]
+    fn github_tags_without_stable_version_error() {
+        // golang/go-shaped: no plain numeric tag → fail at discovery, not with
+        // a download 404 for a guessed `weekly.…` tag.
+        let err = parse_github_tags(r#"[{"name":"weekly.2012-03-27"},{"name":"go1.25.3"}]"#)
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("no stable version tag"), "{err:#}");
+        assert!(format!("{:#}", parse_github_tags("[]").unwrap_err()).contains("no tags"));
+    }
+
+    #[test]
+    fn github_latest_tag_queries_tags_api() {
+        let http = MockHttp::new().with_text(
+            "https://api.github.com/repos/aws/aws-cli/tags?per_page=100",
+            r#"[{"name":"2.44.0"}]"#,
+        );
+        assert_eq!(github_latest_tag(&http, "aws/aws-cli").unwrap(), "2.44.0");
     }
 
     #[test]

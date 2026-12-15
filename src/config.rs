@@ -199,6 +199,14 @@ pub struct ToolConfig {
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub os_replace: Option<BTreeMap<String, String>>,
 
+    // ---- url archive layout ----
+    /// Keep this archive directory intact (e.g. `aws/dist`; `.` = the whole
+    /// archive) under the data dir and expose `exe`/`exes` (paths relative to it)
+    /// as symlinks in `install_dir`, for tools that load runtime files next to
+    /// their binary. Unset = copy only the selected executables (default).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub keep_tree: Option<String>,
+
     // ---- lifecycle hooks (any source; see `hooks.rs`) ----
     /// argv run after a successful install/upgrade of this tool (no shell).
     #[serde(skip_serializing_if = "Option::is_none", default)]
