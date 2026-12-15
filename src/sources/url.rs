@@ -29,7 +29,18 @@ use crate::http::HttpClient;
 use crate::runner::CommandRunner;
 use crate::sources::{parse_spec, template, InstallOutcome, SourceKind};
 
-/// Select which extracted files to install and under what final names.
+/// The one exe-selection rule for plain copies and `keep_tree_auto`: the first
+/// path, in sorted path order, ending in `want` (component-wise, so a bare
+/// name matches by basename).
+fn exe_match<'a, P: AsRef<Path> + 'a>(
+    paths: impl IntoIterator<Item = &'a P>,
+    want: &str,
+) -> Option<&'a P> {
+    paths.into_iter().find(|p| p.as_ref().ends_with(want))
+}
+
+/// Select which extracted files to install and under what final names
+/// ([`exe_match`] over the sorted `extracted` list).
 ///
 /// * `exes` (multi-entry) → pick each named file from the extracted set.
 /// * else `exe`/default → pick the single named file (or the sole file).
@@ -45,9 +56,7 @@ pub fn select_exes<'a>(
         if !names.is_empty() {
             let mut out = Vec::new();
             for want in names {
-                let found = extracted
-                    .iter()
-                    .find(|p| p.file_name().map(|f| f == want.as_str()).unwrap_or(false))
+                let found = exe_match(extracted, want)
                     .with_context(|| {
                         format!("`exes` entry `{want}` not found in extracted archive")
                     })?;
@@ -59,10 +68,7 @@ pub fn select_exes<'a>(
 
     // Single-exe path.
     let wanted = exe.unwrap_or(default_name);
-    if let Some(found) = extracted
-        .iter()
-        .find(|p| p.file_name().map(|f| f == wanted).unwrap_or(false))
-    {
+    if let Some(found) = exe_match(extracted, wanted) {
         return Ok(vec![(found, wanted.to_string())]);
     }
     // Fall back to the sole extracted file, installed under the default name.
@@ -97,26 +103,7 @@ pub fn install(
         bail!("url source received non-url spec `{}`", tool.spec);
     }
     let templated = template::is_templated(&parsed.locator, tool);
-    // `keep_tree` / `keep_tree_auto`: (layout, the tool's tree dir, links),
-    // validated before any download. An explicit `keep_tree` wins. The tree dir
-    // is named by the raw tool key, so a key that is not one plain path
-    // component (`..`, `a/b`) is refused — or, for auto, just copied.
-    let single_component = {
-        let mut parts = Path::new(default_name).components();
-        matches!((parts.next(), parts.next()), (Some(Component::Normal(_)), None))
-    };
-    let tree = match (tool.keep_tree.as_deref(), tool.keep_tree_auto) {
-        (Some(keep), _) => {
-            if !single_component {
-                bail!("`keep_tree` needs a tool name that is a single path component (got `{default_name}`)");
-            }
-            Some((Some(keep), trees_root.join(default_name), tree_links(tool, default_name)?))
-        }
-        (None, Some(true)) if single_component => {
-            Some((None, trees_root.join(default_name), tree_links(tool, default_name)?))
-        }
-        _ => None,
-    };
+    let tree = tree_plan(tool, trees_root, default_name)?;
 
     // Resolve the version + effective URL. Fixed URL → "url" sentinel, no render;
     // templated → delegate the resolve+render spine to the `template` helpers.
@@ -138,19 +125,20 @@ pub fn install(
     }
 
     // Auto only applies to a tar/zip; a bare binary has no tree to keep.
-    let tree = tree.filter(|(keep, ..)| {
-        keep.is_some() || archive::ArchiveFormat::detect(&url).holds_tree()
+    let tree = tree.filter(|t| match t.mode {
+        TreeMode::Explicit(_) => true,
+        TreeMode::Auto => archive::ArchiveFormat::detect(&url).holds_tree(),
     });
-    let (install_paths, install_root) = if let Some((keep, tree_dir, wanted)) = tree {
-        match keep {
-            Some(keep) => {
+    let (install_paths, install_root) = if let Some(TreePlan { mode, dir, links }) = tree {
+        match mode {
+            TreeMode::Explicit(keep) => {
                 let paths = install_tree_from_bytes(
-                    &url, &bytes, keep, &wanted, install_dir, &tree_dir, &installed_version,
+                    &url, &bytes, keep, &links, install_dir, &dir, &installed_version,
                 )?;
-                (paths, Some(tree_dir))
+                (paths, Some(dir))
             }
-            None => install_auto_from_bytes(
-                &url, &bytes, tool, &wanted, install_dir, &tree_dir, &installed_version, default_name,
+            TreeMode::Auto => install_auto_from_bytes(
+                &url, &bytes, tool, &links, install_dir, &dir, &installed_version, default_name,
             )?,
         }
     } else {
@@ -184,6 +172,41 @@ pub fn install(
         // Record the content sha256 so a change to the URL's bytes is detectable.
         sha256: Some(content_sha),
     })
+}
+
+/// How a tree tool's layout is chosen: an explicit `keep_tree` dir, or
+/// `keep_tree_auto`'s [`detect_tree`] on the extracted archive.
+enum TreeMode<'a> {
+    Explicit(&'a str),
+    Auto,
+}
+
+/// A tree tool's plan, validated before any download.
+struct TreePlan<'a> {
+    mode: TreeMode<'a>,
+    /// The tool's tree dir, `<trees_root>/<name>`.
+    dir: PathBuf,
+    /// `(path relative to the kept dir, link name)` per exe ([`tree_links`]).
+    links: Vec<(PathBuf, String)>,
+}
+
+/// The tree plan for `tool`, `None` = plain copy. An explicit `keep_tree`
+/// wins over `keep_tree_auto`. The tree dir is named by the raw tool key, so a
+/// key that is not one plain path component (`..`, `a/b`) is refused for
+/// `keep_tree`, and just copied for auto.
+fn tree_plan<'a>(tool: &'a ToolConfig, trees_root: &Path, default_name: &str) -> Result<Option<TreePlan<'a>>> {
+    let mut parts = Path::new(default_name).components();
+    let single_component = matches!((parts.next(), parts.next()), (Some(Component::Normal(_)), None));
+    let mode = match (tool.keep_tree.as_deref(), tool.keep_tree_auto) {
+        (Some(keep), _) if single_component => TreeMode::Explicit(keep),
+        (Some(_), _) => {
+            bail!("`keep_tree` needs a tool name that is a single path component (got `{default_name}`)")
+        }
+        (None, Some(true)) if single_component => TreeMode::Auto,
+        _ => return Ok(None),
+    };
+    let links = tree_links(tool, default_name)?;
+    Ok(Some(TreePlan { mode, dir: trees_root.join(default_name), links }))
 }
 
 /// Shared download-payload installer used by the `url` and `http` sources:
@@ -300,7 +323,9 @@ fn install_tree_from_bytes(
 /// `keep_tree_auto` installer: extract into a staging dir inside `tree_dir`
 /// and let [`detect_tree`] decide. A bundled runtime → publish the detected
 /// root like `keep_tree` (returns the tree dir as `install_root`); otherwise
-/// copy the exes exactly as a plain install would and drop the staging.
+/// copy the exes exactly as a plain install would. Either way an empty
+/// `tree_dir` (this tool's only — the shared trees root is left alone for
+/// parallel installs) is removed afterwards.
 #[allow(clippy::too_many_arguments)]
 fn install_auto_from_bytes(
     name_hint: &str,
@@ -312,40 +337,38 @@ fn install_auto_from_bytes(
     version: &str,
     default_name: &str,
 ) -> Result<(Vec<PathBuf>, Option<PathBuf>)> {
-    let (staging, unpacked) = stage_archive(name_hint, bytes, tree_dir)?;
-    match detect_tree(&unpacked, wanted)? {
-        Some(found) => {
-            let shown = if found.root.as_os_str().is_empty() {
-                ".".to_string()
-            } else {
-                found.root.display().to_string()
-            };
-            crate::step!("keeping archive dir `{shown}` ({})", found.reasons.join(", "));
-            let kept = unpacked.join(&found.root);
-            let what = format!("archive dir `{shown}`");
-            let paths =
-                publish_tree(staging, &kept, &found.links, &what, install_dir, tree_dir, version)?;
-            Ok((paths, Some(tree_dir.to_path_buf())))
-        }
-        None => {
-            let extracted = archive::collect_files(&unpacked)?;
+    let result = (|| {
+        let (staging, unpacked) = stage_archive(name_hint, bytes, tree_dir)?;
+        let entries = walk_tree(&unpacked)?;
+        let Some(found) = detect_tree(&unpacked, &entries, wanted)? else {
+            let files: Vec<PathBuf> = entries
+                .iter()
+                .filter(|(_, kind)| *kind == EntryKind::File)
+                .map(|(rel, _)| unpacked.join(rel))
+                .collect();
             let paths = copy_selected(
-                &extracted,
+                &files,
                 install_dir,
                 tool.exe.as_deref(),
                 tool.exes.as_deref(),
                 tool.rename.as_deref(),
                 default_name,
-            );
-            drop(staging);
-            // Only if nothing else (an earlier tree) lives there.
-            let _ = std::fs::remove_dir(tree_dir).and_then(|()| match tree_dir.parent() {
-                Some(trees_root) => std::fs::remove_dir(trees_root),
-                None => Ok(()),
-            });
-            Ok((paths?, None))
-        }
-    }
+            )?;
+            return Ok((paths, None));
+        };
+        let shown = match found.root.to_str() {
+            Some("") => ".".to_string(),
+            _ => found.root.display().to_string(),
+        };
+        crate::step!("keeping archive dir `{shown}` ({})", found.reasons.join(", "));
+        let what = format!("archive dir `{shown}`");
+        let kept = unpacked.join(&found.root);
+        let paths = publish_tree(staging, &kept, &found.links, &what, install_dir, tree_dir, version)?;
+        Ok((paths, Some(tree_dir.to_path_buf())))
+    })();
+    // Fails (harmlessly) unless empty: a kept or earlier tree stays.
+    let _ = std::fs::remove_dir(tree_dir);
+    result
 }
 
 /// Extract `bytes` into a fresh staging dir inside `tree_dir` (same
@@ -368,10 +391,10 @@ fn stage_archive(
 }
 
 /// Publish `kept` (a dir inside `staging`, described by `what` in errors):
-/// verify every `wanted` path exists under it, move it to
-/// `tree_dir/<version>-<id>`, check each entry still resolves inside the moved
-/// tree (an exe symlink pointing elsewhere is refused), then point a symlink
-/// per executable in `install_dir` at it. A failure at any step leaves the
+/// verify every `wanted` path resolves to a file inside it (an exe symlink
+/// pointing elsewhere is refused before anything is chmodded), move it to
+/// `tree_dir/<version>-<id>`, re-check that once the rest of the archive is
+/// gone, then point a symlink per executable in `install_dir` at it. A failure at any step leaves the
 /// previous install working and removes the new tree. After success, trees
 /// other than the new one and the one the links pointed at before (kept for
 /// still-running processes) are pruned. Returns the links.
@@ -384,13 +407,22 @@ fn publish_tree(
     tree_dir: &Path,
     version: &str,
 ) -> Result<Vec<PathBuf>> {
-    // Validate every executable before publishing anything.
+    // Validate every executable before publishing (or chmodding) anything.
+    let kept_canon = std::fs::canonicalize(kept)
+        .with_context(|| format!("resolving {}", kept.display()))?;
+    let resolves_inside = |dir: &Path, rel: &Path| {
+        std::fs::canonicalize(dir.join(rel)).is_ok_and(|p| p.starts_with(dir) && p.is_file())
+    };
     for (rel, _) in wanted {
-        let path = kept.join(rel);
-        if !path.is_file() {
+        if kept.join(rel).symlink_metadata().is_err() {
             bail!("`{}` not found under {what}", rel.display());
         }
-        archive::make_executable(&path)?;
+        if !resolves_inside(&kept_canon, rel) {
+            bail!("`{}` does not resolve to a file inside {what}", rel.display());
+        }
+    }
+    for (rel, _) in wanted {
+        archive::make_executable(&kept.join(rel))?;
     }
 
     let id = staging
@@ -413,9 +445,7 @@ fn publish_tree(
         .with_context(|| format!("resolving {}", final_dir.display()))?;
     // Only link what resolves inside the tree now that the rest is gone.
     for (rel, _) in wanted {
-        let inside = std::fs::canonicalize(final_dir.join(rel))
-            .is_ok_and(|p| p.starts_with(&final_dir) && p.is_file());
-        if !inside {
+        if !resolves_inside(&final_dir, rel) {
             let _ = std::fs::remove_dir_all(&final_dir);
             bail!("`{}` does not resolve to a file inside {what}", rel.display());
         }
@@ -474,10 +504,10 @@ struct DetectedTree {
 }
 
 /// Decide statically (nothing is executed, no `ldd`) whether an extracted
-/// archive bundles a runtime its executables need. Each `wanted` entry
-/// (`exe`/`exes`, matched as a path suffix — a bare name matches by basename,
-/// shallowest then first in path order) must be found as a file or symlink,
-/// else `None` (the plain copy then reports the miss or picks the sole file).
+/// archive (`entries` = [`walk_tree`] of `unpacked`) bundles a runtime its
+/// executables need. Each `wanted` entry is picked by [`exe_match`] among files
+/// and symlinks — the same rule the plain copy uses — and a miss → `None` (the
+/// copy then reports it or picks the sole file).
 ///
 /// Signals, any one of which keeps a tree:
 /// * a wanted exe is a symlink (it must resolve inside the archive);
@@ -486,43 +516,42 @@ struct DetectedTree {
 ///
 /// No signal (a standalone binary plus README/LICENSE/completions/man) →
 /// `None`: copy. Otherwise the root is the deepest directory containing each
-/// exe's dir, each symlink target's dir, each library's dir and each runtime
-/// dir's parent — so `pkg/bin/tool` + `pkg/lib/` keeps `pkg`, and aws-cli's
+/// exe's dir, each library's dir and each runtime dir's parent — so
+/// `pkg/bin/tool` + `pkg/lib/` keeps `pkg`, and aws-cli's
 /// `aws/dist/{aws,libpython…so}` keeps `aws/dist` (not the `aws/install`
-/// beside it).
-fn detect_tree(unpacked: &Path, wanted: &[(PathBuf, String)]) -> Result<Option<DetectedTree>> {
-    let entries = walk_tree(unpacked)?;
-    let base = std::fs::canonicalize(unpacked)
-        .with_context(|| format!("resolving {}", unpacked.display()))?;
+/// beside it) — widened until it also holds the in-archive target of every
+/// symlink inside it, so no kept link dangles once the rest is dropped.
+fn detect_tree(
+    unpacked: &Path,
+    entries: &[(PathBuf, EntryKind)],
+    wanted: &[(PathBuf, String)],
+) -> Result<Option<DetectedTree>> {
     let parent = |p: &Path| p.parent().map(Path::to_path_buf).unwrap_or_default();
     let mut anchors: Vec<PathBuf> = Vec::new();
     let mut reasons: Vec<String> = Vec::new();
     let mut found: Vec<(PathBuf, String)> = Vec::new();
 
+    let candidates: Vec<&PathBuf> =
+        entries.iter().filter(|(_, k)| *k != EntryKind::Dir).map(|(rel, _)| rel).collect();
     for (want, link) in wanted {
-        let pick = entries
-            .iter()
-            .filter(|(rel, kind)| *kind != EntryKind::Dir && rel.ends_with(want))
-            .min_by_key(|(rel, _)| (rel.components().count(), rel.clone()));
-        let Some((rel, kind)) = pick else {
+        let Some(rel) = exe_match(candidates.iter().copied(), &want.to_string_lossy()) else {
             return Ok(None);
         };
         anchors.push(parent(rel));
-        if *kind == EntryKind::Link {
-            let target = std::fs::canonicalize(unpacked.join(rel))
-                .ok()
-                .and_then(|t| t.strip_prefix(&base).ok().map(Path::to_path_buf))
-                .with_context(|| {
-                    format!("`{}` is a symlink that does not resolve inside the archive", rel.display())
-                })?;
-            anchors.push(parent(&target));
+        if unpacked.join(rel).symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
+            let base = std::fs::canonicalize(unpacked)
+                .with_context(|| format!("resolving {}", unpacked.display()))?;
+            let inside = std::fs::canonicalize(unpacked.join(rel)).is_ok_and(|t| t.starts_with(&base));
+            if !inside {
+                bail!("`{}` is a symlink that does not resolve inside the archive", rel.display());
+            }
             reasons.push(format!("`{}` is a symlink", rel.display()));
         }
         found.push((rel.clone(), link.clone()));
     }
 
     let (mut libs, mut dirs) = (Vec::new(), Vec::new());
-    for (rel, kind) in &entries {
+    for (rel, kind) in entries {
         let name = rel.file_name().and_then(|n| n.to_str()).unwrap_or_default();
         match kind {
             EntryKind::Dir if RUNTIME_DIRS.contains(&name) => {
@@ -549,17 +578,56 @@ fn detect_tree(unpacked: &Path, wanted: &[(PathBuf, String)]) -> Result<Option<D
         return Ok(None);
     }
 
-    let mut root: Vec<Component> = anchors[0].components().collect();
-    for a in &anchors[1..] {
-        let n = root.iter().zip(a.components()).take_while(|(x, y)| **x == *y).count();
-        root.truncate(n);
+    // One hop at a time, so a chain through a dir outside the root widens it
+    // to that dir on one pass and to the next hop's on the following one. The
+    // root only ever shrinks toward the archive root, so this terminates.
+    let mut root = common_dir(&anchors);
+    loop {
+        let missing: Vec<PathBuf> = entries
+            .iter()
+            .filter(|(rel, kind)| *kind == EntryKind::Link && rel.starts_with(&root))
+            .filter_map(|(rel, _)| link_target(unpacked, rel))
+            .filter(|t| !t.starts_with(&root))
+            .map(|t| parent(&t))
+            .collect();
+        if missing.is_empty() {
+            break;
+        }
+        anchors.extend(missing);
+        root = common_dir(&anchors);
     }
-    let root: PathBuf = root.into_iter().collect();
     let links = found
         .into_iter()
         .map(|(rel, link)| (rel.strip_prefix(&root).unwrap_or(&rel).to_path_buf(), link))
         .collect();
     Ok(Some(DetectedTree { root, links, reasons }))
+}
+
+/// The deepest directory containing every path in `dirs` (`""` = the root).
+fn common_dir(dirs: &[PathBuf]) -> PathBuf {
+    let mut common: Vec<Component> = dirs.first().map(|d| d.components().collect()).unwrap_or_default();
+    for d in dirs.iter().skip(1) {
+        let n = common.iter().zip(d.components()).take_while(|(x, y)| **x == *y).count();
+        common.truncate(n);
+    }
+    common.into_iter().collect()
+}
+
+/// Where the symlink at archive path `rel` points, as an archive path,
+/// resolved lexically (one hop). `None` when it is absolute or climbs out of
+/// the archive — a target outside is never pulled into the tree.
+fn link_target(unpacked: &Path, rel: &Path) -> Option<PathBuf> {
+    let target = std::fs::read_link(unpacked.join(rel)).ok()?;
+    let mut out = rel.parent()?.to_path_buf();
+    for c in target.components() {
+        match c {
+            Component::Normal(p) => out.push(p),
+            Component::CurDir => {}
+            Component::ParentDir if out.pop() => {}
+            _ => return None,
+        }
+    }
+    Some(out)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1325,8 +1393,8 @@ mod tests {
 
     // ---- keep_tree_auto ----
 
-    /// A tar.gz of `(path, Some(data))` files and `(path, None)` → symlink to
-    /// `link_target` entries.
+    /// A tar.gz of `files` (`(path, data)`, mode 0755) then `links`
+    /// (`(path, target)` symlinks).
     fn targz_with_links(files: &[(&str, &[u8])], links: &[(&str, &str)]) -> Vec<u8> {
         let mut tar_bytes = Vec::new();
         {
@@ -1442,7 +1510,89 @@ mod tests {
         assert_eq!(out.install_paths, vec![env.bin.join("tool")]);
         assert!(env.bin.join("tool").symlink_metadata().unwrap().file_type().is_file());
         assert_eq!(std::fs::read(env.bin.join("tool")).unwrap(), b"tool");
-        assert!(!env.trees.exists() && !env.trees.parent().unwrap().exists(), "no tree dir left");
+        assert!(!env.trees.exists(), "no tree dir left");
+    }
+
+    #[test]
+    fn auto_copy_cleans_only_its_own_tree_dir() {
+        use crate::http::MockHttp;
+        let env = env();
+        // Another tool's tree dir, just created by a parallel install.
+        let other = env.trees.parent().unwrap().join("other-tool");
+        std::fs::create_dir_all(&other).unwrap();
+        let url = "https://example.com/tool.tar.gz";
+        let http = MockHttp::new().with_bytes(url, targz(&[("tool", b"tool"), ("LICENSE", b"l")]));
+        install_aws(&env, &auto_tool(url, &["tool"]), &http).unwrap();
+        assert!(!env.trees.exists());
+        assert!(other.is_dir(), "the shared trees root and siblings are left alone");
+    }
+
+    #[test]
+    fn auto_uses_the_copy_selection_rule_for_same_named_exes() {
+        use crate::http::MockHttp;
+        // `a/z/tool` sorts before the shallower `b/tool`: both layouts take it.
+        let url = "https://example.com/two.tar.gz";
+        let files: [(&str, &[u8]); 2] = [("a/z/tool", b"deep"), ("b/tool", b"shallow")];
+        let env = env();
+        let http = MockHttp::new().with_bytes(url, targz(&files));
+        install_aws(&env, &auto_tool(url, &["tool"]), &http).unwrap();
+        assert!(env.bin.join("tool").symlink_metadata().unwrap().file_type().is_file());
+        assert_eq!(std::fs::read(env.bin.join("tool")).unwrap(), b"deep");
+
+        let env = self::env();
+        let http = MockHttp::new().with_bytes(url, targz(&[files[0], files[1], ("a/libx.so", b"x")]));
+        install_aws(&env, &auto_tool(url, &["tool"]), &http).unwrap();
+        assert!(env.bin.join("tool").symlink_metadata().unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read(env.bin.join("tool")).unwrap(), b"deep");
+    }
+
+    #[test]
+    fn auto_widens_root_to_cover_in_archive_symlink_targets() {
+        use crate::http::MockHttp;
+        let env = env();
+        // `top/pkg` holds the exe and library, but its `share/conf` link chains
+        // through `top/hop/` to `real/`: the root widens hop by hop to `.`.
+        // A link to outside the archive neither widens nor fails.
+        let url = "https://example.com/chain.tar.gz";
+        let http = MockHttp::new().with_bytes(
+            url,
+            targz_with_links(
+                &[("top/pkg/bin/tool", b"tool"), ("top/pkg/libx.so", b"x"), ("real/conf.txt", b"conf")],
+                &[
+                    ("top/pkg/share/conf", "../../hop/conf"),
+                    ("top/hop/conf", "../../real/conf.txt"),
+                    ("top/pkg/share/system", "/etc/hostname"),
+                ],
+            ),
+        );
+        install_aws(&env, &auto_tool(url, &["tool"]), &http).unwrap();
+        let tree = only_tree(&env);
+        assert_eq!(std::fs::read_link(env.bin.join("tool")).unwrap(), tree.join("top/pkg/bin/tool"));
+        assert_eq!(std::fs::read(tree.join("top/pkg/share/conf")).unwrap(), b"conf");
+    }
+
+    #[test]
+    fn exe_symlink_leaving_kept_dir_is_refused_before_chmod() {
+        use std::os::unix::fs::PermissionsExt;
+        // Explicit `keep_tree`: the exe links to a file outside the kept dir.
+        let root = tempfile::tempdir().unwrap();
+        let outside = root.path().join("outside-tool");
+        std::fs::write(&outside, b"x").unwrap();
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let tree_dir = root.path().join("trees/t");
+        std::fs::create_dir_all(&tree_dir).unwrap();
+        let staging = tempfile::Builder::new().prefix(STAGE_PREFIX).tempdir_in(&tree_dir).unwrap();
+        let kept = staging.path().join("unpack/pkg");
+        std::fs::create_dir_all(&kept).unwrap();
+        std::os::unix::fs::symlink(&outside, kept.join("tool")).unwrap();
+        let wanted = vec![(PathBuf::from("tool"), "tool".to_string())];
+        let bin = root.path().join("bin");
+        let err = publish_tree(staging, &kept, &wanted, "`keep_tree` directory `pkg`", &bin, &tree_dir, "1")
+            .unwrap_err();
+        assert!(err.to_string().contains("does not resolve to a file inside"), "{err}");
+        let mode = std::fs::metadata(&outside).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o644, "outside target not chmodded");
+        assert!(!bin.exists());
     }
 
     #[test]
@@ -1488,6 +1638,7 @@ mod tests {
         let err = install_aws(&env, &auto_tool(url, &["tool"]), &http).unwrap_err();
         assert!(err.to_string().contains("does not resolve inside the archive"), "{err}");
         assert!(!env.bin.exists(), "nothing published");
+        assert!(!env.trees.exists(), "no empty tree dir left");
     }
 
     #[test]

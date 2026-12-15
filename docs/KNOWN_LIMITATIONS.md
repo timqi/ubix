@@ -43,6 +43,19 @@ case works today; each note records the edge and why it was left.
   Supporting them needs an `aliases` config field + post-install symlinks tracked
   in state (removal is already unlink-by-tracked-file). (`src/aqua/synth.rs`)
 
+- **`keep_tree_auto` detection is a small static heuristic.** Signals are
+  archive-wide, not relative to the exe: an unrelated `.so` or `lib/` anywhere
+  keeps a tree (and widens the root toward it — only disk cost). Runtimes
+  without those signals — `share/`, `resources/`, `jre/`, `node_modules/`,
+  `.app`/Frameworks layouts — are not detected and still copy; set an explicit
+  `keep_tree`. Zip symlinks are never seen: `archive::unzip` writes them as
+  regular files, so the "exe is a symlink" signal and target widening work for
+  tar only. Link targets are resolved lexically one hop at a time, so a `..`
+  after a directory symlink is followed textually, not physically. Scripts that
+  locate their files via an unresolved `$0` may still break behind the link.
+  The decision is recomputed per install and only shown on the progress line
+  (not persisted). (`src/sources/url.rs::detect_tree`)
+
 ## `outdated` / version discovery
 - **Go latest-version query uses the install package path, not the module root.**
   `go:golang.org/x/tools/cmd/stringer` installs fine, but the `@latest` query 404s
