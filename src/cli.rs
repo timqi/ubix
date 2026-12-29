@@ -1,5 +1,7 @@
 //! Clap CLI definition (§7) and command dispatch.
 
+use std::collections::BTreeSet;
+
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
 
@@ -586,36 +588,31 @@ impl App {
             }
         }
 
-        // 2) LTS-jump detection (§5.4): if the live fnm default differs from the
-        //    recorded one, npm tools in scope must be reinstalled on the new node.
-        //    Only probe fnm (and print the notice) when the scope actually holds
-        //    an npm tool — otherwise it's a pointless subprocess + misleading msg.
-        let scope_has_npm = selection.declared.iter().any(|n| {
-            cfg.tools
-                .get(n)
-                .and_then(|t| cfg.parsed_spec(t).ok())
-                .map(|p| p.source == SourceKind::Npm)
-                .unwrap_or(false)
-        }) || selection
-            .orphans
+        // 2) LTS-jump detection (§5.4), per tool: an npm tool whose recorded node
+        //    differs from the live fnm default must be reinstalled on the new one.
+        //    Only probe fnm when the scope holds an installed npm tool.
+        let npm_installed: Vec<(&String, Option<String>)> = selection
+            .declared
             .iter()
-            .any(|n| state!().tool(n).map(|r| r.source == "npm").unwrap_or(false));
-
-        let (live_node, lts_jumped) = if scope_has_npm {
-            let recorded_node = state!().runtime.node_default.clone();
-            let live_node = npm::current_default_node(self.runner.as_ref());
-            let lts_jumped = npm::lts_jump(recorded_node.as_deref(), live_node.as_deref());
-            if lts_jumped && live_node.is_some() {
-                self.say(format!(
-                    "node default changed {} -> {} (npm tools will be reinstalled)",
-                    recorded_node.as_deref().unwrap_or("none"),
-                    live_node.as_deref().unwrap_or("?")
-                ));
+            .filter(|n| {
+                cfg.parsed_spec(&cfg.tools[*n]).is_ok_and(|p| p.source == SourceKind::Npm)
+            })
+            .filter_map(|n| {
+                let rec = state!().tool(n).filter(|r| r.source == "npm")?;
+                Some((n, rec.node.clone()))
+            })
+            .collect();
+        let mut node_jumped: BTreeSet<&String> = BTreeSet::new();
+        if !npm_installed.is_empty() {
+            if let Some(live) = npm::current_default_node(self.runner.as_ref()) {
+                for (name, recorded) in &npm_installed {
+                    if npm::lts_jump(recorded.as_deref(), Some(&live)) {
+                        self.say(node_jump_notice(name, recorded.as_deref(), &live));
+                        node_jumped.insert(*name);
+                    }
+                }
             }
-            (live_node, lts_jumped)
-        } else {
-            (None, false)
-        };
+        }
 
         // 3) Backfill the real version for records stuck on the `latest` sentinel,
         //    by running the installed binary's `--version` (no reinstall, no
@@ -738,6 +735,7 @@ impl App {
                 let tool = &cfg.tools[name];
                 let installed = installed.as_ref();
                 let decided = cfg.parsed_spec(tool).and_then(|parsed| {
+                    let lts_jumped = node_jumped.contains(name);
                     self.decide_action(&cfg, &parsed, tool, installed, lts_jumped, args.force)
                 });
                 let done = match &decided {
@@ -888,7 +886,7 @@ impl App {
             rep.push(entry);
         }
         // Without --json a failure fails the run here, after every other tool
-        // finished and was recorded (and before the node default is advanced).
+        // finished and was recorded.
         if !self.json && !failures.is_empty() {
             if failures.len() == 1 {
                 return Err(failures.remove(0).1);
@@ -903,20 +901,6 @@ impl App {
                 selection.declared.len(),
                 failed.join(", ")
             );
-        }
-
-        // 6) Record the (possibly new) node default — ONLY on `--all` and not
-        //    dry-run (aligns with the former `!scoped` semantics). A scoped
-        //    upgrade reinstalls just the named npm tools, not every npm tool, so
-        //    leaving `node_default` unchanged lets a later `upgrade --all` still
-        //    detect the LTS jump and reinstall the rest.
-        if args.all && !dry_run && scope_has_npm {
-            if let (Some(live), Some(locked)) = (live_node, locked_opt.as_mut()) {
-                if locked.state.runtime.node_default.as_deref() != Some(live.as_str()) {
-                    locked.state.runtime.node_default = Some(live);
-                    locked.save()?;
-                }
-            }
         }
 
         if dry_run {
@@ -964,7 +948,7 @@ impl App {
             return Ok(UpgradeAction::Upgrade { latest: None });
         }
 
-        // npm LTS jump → reinstall all npm tools on the new node.
+        // npm LTS jump → reinstall this tool on the new node.
         if parsed.source == SourceKind::Npm && lts_jumped {
             return Ok(UpgradeAction::Upgrade { latest: None });
         }
@@ -1687,6 +1671,7 @@ impl App {
                 installed_at: Some(now.clone()),
                 updated_at: Some(now),
                 pre_remove: tool.pre_remove.clone(),
+                node: None,
             });
         }
         // github/gitlab/url/go/cargo/npm "upgrade" is a reinstall in place.
@@ -1726,6 +1711,8 @@ impl App {
         };
         step!("resolving {}{}", tool.spec, suffix);
 
+        // The node an npm tool lands on, recorded for the LTS-jump check (§5.4).
+        let mut node = None;
         let outcome = match parsed.source {
             SourceKind::Github => {
                 let src = GithubSource::for_tool(
@@ -1740,7 +1727,11 @@ impl App {
             }
             SourceKind::Pypi => uv::install(tool, self.runner.as_ref(), &install_dir, reinstall)?,
             SourceKind::Pixi => pixi::install(tool, self.runner.as_ref())?,
-            SourceKind::Npm => npm::install(tool, self.runner.as_ref())?,
+            SourceKind::Npm => {
+                let (outcome, installed_on) = npm::install(tool, self.runner.as_ref())?;
+                node = Some(installed_on);
+                outcome
+            }
             SourceKind::Cargo => cargo::install(tool, self.runner.as_ref(), &install_dir)?,
             SourceKind::Go => go::install(tool, self.runner.as_ref(), &install_dir)?,
             SourceKind::Url => url::install(
@@ -1805,6 +1796,7 @@ impl App {
             installed_at: Some(now.clone()),
             updated_at: Some(now),
             pre_remove: tool.pre_remove.clone(),
+            node,
         })
     }
 }
@@ -2045,6 +2037,19 @@ fn run_nodejs_runtime(
     let default_arg = fnm_install_lts(runner, &fnm_s)?;
     fnm_set_default(runner, &fnm_s, &default_arg)?;
     Ok(default_arg)
+}
+
+/// The `upgrade` line announcing that npm tool `name` is reinstalled because the
+/// fnm default node is not the one it was recorded on.
+fn node_jump_notice(name: &str, recorded: Option<&str>, live: &str) -> String {
+    match recorded {
+        Some(old) => {
+            format!("`{name}`: node default changed {old} -> {live} (will be reinstalled)")
+        }
+        None => format!(
+            "`{name}`: no record of the node it was installed on (will be reinstalled on {live})"
+        ),
+    }
 }
 
 /// `upgrade --node-lts`: install the latest LTS via the `fnm` on PATH and make
@@ -2882,6 +2887,7 @@ mod tests {
             installed_at: None,
             updated_at: None,
             pre_remove: None,
+            node: None,
         }
     }
 
@@ -3994,5 +4000,160 @@ mod tests {
         assert_eq!(std::fs::read(root.join("bin/aws")).unwrap(), b"two");
         let state = load_state(root);
         assert_eq!(state.tools["aws-cli"].install_root, None);
+    }
+
+    // ---- npm node tracking through the real upgrade flow ----
+
+    const NPM_CONFIG: &str = "[tools.a]\nspec = \"npm:a\"\n[tools.b]\nspec = \"npm:b\"\n";
+
+    /// `a` and `b` installed at their latest `1.0.0`, `node` being an optional
+    /// `node = …` line for each record.
+    fn npm_state(node: &str) -> String {
+        ["a", "b"]
+            .map(|n| {
+                format!(
+                    "[tools.{n}]\nsource = \"npm\"\ninstalled_version = \"1.0.0\"\n\
+                     install_paths = []\n{node}\n"
+                )
+            })
+            .concat()
+    }
+
+    fn npm_root(state: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("cfg")).unwrap();
+        std::fs::create_dir_all(dir.path().join("data")).unwrap();
+        std::fs::write(dir.path().join("cfg/config.toml"), NPM_CONFIG).unwrap();
+        std::fs::write(dir.path().join("data/state.toml"), state).unwrap();
+        dir
+    }
+
+    /// Run `ubix <args>` with `live` as the fnm default node; returns the result
+    /// and the packages `npm i -g` was invoked for.
+    fn npm_run(root: &Path, live: &str, npm_ok: bool, args: &[&str]) -> (Result<()>, Vec<String>) {
+        let mut runner = MockRunner::new()
+            .with_present("fnm")
+            .expect(FNM_NODE_VERSION, ok_out(&format!("{live}\n")))
+            .expect("fnm env", ok_out("export FNM_DIR=\"/fnm\"\n"));
+        let mut http = MockHttp::new();
+        for n in ["a", "b"] {
+            let status = if npm_ok { 0 } else { 1 };
+            runner = runner
+                .expect(
+                    &format!("fnm exec --using=default -- npm i -g {n}"),
+                    CommandOutput { status, stdout: String::new(), stderr: "boom".into() },
+                )
+                .expect(&format!("/fnm/aliases/default/bin/{n} --version"), ok_out("1.0.0\n"));
+            http = http.with_text(
+                &format!("https://registry.npmjs.org/{n}/latest"),
+                r#"{"version":"1.0.0"}"#,
+            );
+        }
+        let log = runner.calls_handle();
+        let app = App {
+            paths: Paths { config_dir: root.join("cfg"), data_dir: root.join("data") },
+            runner: Box::new(runner),
+            ..test_app(http)
+        };
+        let argv = ["ubix"].iter().chain(args);
+        let result = app.run(Cli::try_parse_from(argv).unwrap());
+        let installs = log
+            .borrow()
+            .iter()
+            .filter(|c| c.args.iter().any(|a| a == "i"))
+            .map(|c| c.args.last().unwrap().clone())
+            .collect();
+        (result, installs)
+    }
+
+    /// The packages a successful run installed.
+    fn npm_installs(root: &Path, live: &str, args: &[&str]) -> Vec<String> {
+        let (result, installs) = npm_run(root, live, true, args);
+        result.unwrap();
+        installs
+    }
+
+    fn node_of(root: &Path, name: &str) -> Option<String> {
+        load_state(root).tools[name].node.clone()
+    }
+
+    #[test]
+    fn npm_install_records_node_and_scoped_upgrade_settles() {
+        // Both the `add` flow and an upgrade that installs a missing tool record it.
+        for args in [&["add", "npm:a", "--force"][..], &["upgrade", "a"]] {
+            let dir = npm_root("");
+            let root = dir.path();
+            assert_eq!(npm_installs(root, "v22.0.0", args), ["a"]);
+            assert_eq!(node_of(root, "a").as_deref(), Some("v22.0.0"));
+            assert!(npm_installs(root, "v22.0.0", &["upgrade", "a"]).is_empty());
+        }
+    }
+
+    #[test]
+    fn npm_node_jump_is_tracked_per_tool() {
+        let dir = npm_root(&npm_state("node = \"v20.0.0\""));
+        let root = dir.path();
+        // A dry run neither installs nor records.
+        assert!(npm_installs(root, "v22.0.0", &["upgrade", "a", "--dry-run"]).is_empty());
+        assert_eq!(node_of(root, "a").as_deref(), Some("v20.0.0"));
+
+        assert_eq!(npm_installs(root, "v22.0.0", &["upgrade", "a"]), ["a"]);
+        assert_eq!(node_of(root, "b").as_deref(), Some("v20.0.0"));
+        assert!(npm_installs(root, "v22.0.0", &["upgrade", "a"]).is_empty());
+        // `b` still has its own jump pending; `--all` leaves the settled `a` alone.
+        assert_eq!(npm_installs(root, "v22.0.0", &["upgrade", "--all"]), ["b"]);
+        assert!(npm_installs(root, "v22.0.0", &["upgrade", "--all"]).is_empty());
+
+        // Next jump, one scoped upgrade at a time.
+        assert_eq!(npm_installs(root, "v24.0.0", &["upgrade", "a"]), ["a"]);
+        assert_eq!(npm_installs(root, "v24.0.0", &["upgrade", "b"]), ["b"]);
+        assert!(npm_installs(root, "v24.0.0", &["upgrade", "a", "b"]).is_empty());
+    }
+
+    #[test]
+    fn npm_legacy_state_uses_the_global_node() {
+        let legacy = format!("{}[_runtime]\nnode_default = \"v22.0.0\"\n", npm_state(""));
+        let dir = npm_root(&legacy);
+        let root = dir.path();
+        assert!(npm_installs(root, "v22.0.0", &["upgrade", "--all"]).is_empty());
+        // A jump after the migration: the scoped upgrade must not lose `b`'s.
+        assert_eq!(npm_installs(root, "v24.0.0", &["upgrade", "a"]), ["a"]);
+        assert_eq!(node_of(root, "b").as_deref(), Some("v22.0.0"));
+        let text = std::fs::read_to_string(root.join("data/state.toml")).unwrap();
+        assert!(!text.contains("_runtime"), "{text}");
+        assert_eq!(npm_installs(root, "v24.0.0", &["upgrade", "b"]), ["b"]);
+    }
+
+    #[test]
+    fn npm_legacy_state_without_global_reinstalls_once() {
+        let dir = npm_root(&npm_state(""));
+        let root = dir.path();
+        assert_eq!(npm_installs(root, "v22.0.0", &["upgrade", "a"]), ["a"]);
+        assert!(npm_installs(root, "v22.0.0", &["upgrade", "a"]).is_empty());
+        assert_eq!(npm_installs(root, "v22.0.0", &["upgrade", "b"]), ["b"]);
+    }
+
+    #[test]
+    fn npm_failed_install_keeps_the_recorded_node() {
+        let dir = npm_root(&npm_state("node = \"v20.0.0\""));
+        let root = dir.path();
+        let (result, installs) = npm_run(root, "v22.0.0", false, &["upgrade", "a"]);
+        assert!(result.unwrap_err().to_string().contains("boom"));
+        assert_eq!(installs, ["a"]);
+        assert_eq!(node_of(root, "a").as_deref(), Some("v20.0.0"));
+        // Still pending, so the next run retries.
+        assert_eq!(npm_installs(root, "v22.0.0", &["upgrade", "a"]), ["a"]);
+    }
+
+    #[test]
+    fn node_jump_notice_never_claims_a_change_from_none() {
+        assert_eq!(
+            node_jump_notice("a", Some("v20.0.0"), "v22.0.0"),
+            "`a`: node default changed v20.0.0 -> v22.0.0 (will be reinstalled)"
+        );
+        assert_eq!(
+            node_jump_notice("a", None, "v22.0.0"),
+            "`a`: no record of the node it was installed on (will be reinstalled on v22.0.0)"
+        );
     }
 }

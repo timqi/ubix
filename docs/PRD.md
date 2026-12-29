@@ -215,8 +215,13 @@ install_paths     = ["/home/qiqi/.local/bin/gotool"]   # go 无账本 → 卸载
 installed_at      = "2026-07-02T08:45:00Z"
 updated_at        = "2026-07-02T08:45:00Z"
 
-[_runtime]                                              # 顶层：记录 fnm default node 版本等运行时事实
-node_default      = "v22.14.0"
+[tools.pnpm]
+source            = "npm"
+installed_version = "9.1.0"
+install_paths     = ["/home/qiqi/.local/share/fnm/aliases/default/bin/pnpm"]
+node              = "v22.14.0"                          # 仅 npm：安装时的 fnm default node 版本（§5.4）
+installed_at      = "2026-07-02T08:45:00Z"
+updated_at        = "2026-07-02T08:45:00Z"
 ```
 
 ### 4.6 schema 版本与迁移（D13）
@@ -274,7 +279,8 @@ darwin-arm64 = "codex-aarch64-apple-darwin.zst"
 - **前置 default node 校验**：任何 npm 操作前先 `fnm exec --using=default -- node --version` 确认存在可用的 fnm default node；缺失则报错 `no fnm default node set; run \`ubix bootstrap nodejs\` first`。
 - **PATH 目录运行时探测**：**不硬编码** `~/.local/share/fnm`。通过 `fnm env --json`（或读 `FNM_DIR`，并处理 legacy `~/.fnm` 回退）取得实际 base，得到稳定 alias bin 目录 `<base>/aliases/default/bin` 加入 PATH。alias 是软链，LTS 大版本升级自动跟随。
 - 包操作**一律经 fnm default node 执行**：`fnm exec --using=default -- npm i -g <pkg>[@version]` / `… npm rm -g <pkg>`。**绝不**直接跑裸 `npm`——PATH 上的 `npm` 可能是版本管理器（如 mise/asdf）的 shim，指向另一个 node，会把全局包装错地方、而 ubix 记的是 fnm alias-bin 路径导致找不到。走 `fnm exec` 保证用的是 fnm default node 的 npm。
-- **LTS 跃迁检测**：state 记录 `_runtime.node_default`；每次 `upgrade` 读 `fnm current`/`fnm default` 实际版本，与记录值比较；不同则在新 default 上**重装 scope 内的 `npm` 来源工具**并（仅 `--all` 时）更新记录，保持幂等（重装同样经 `fnm exec --using=default` 且先校验 default node）。
+- **LTS 跃迁检测**（按工具）：每个 npm 工具的 state 记录存它安装时的 fnm default node 版本（`node`），安装/升级成功才写入。`upgrade` 用 `fnm exec --using=default -- node --version` 读实际版本，与 scope 内各 npm 工具自己的 `node` 比较；不同则在新 default 上**重装该工具**并更新其记录，其余 npm 工具留待各自下次 `upgrade`（限定或 `--all`）。
+  - 迁移：旧 state 的全局 `_runtime.node_default` 读入时填给缺 `node` 的 npm 记录，下次保存即不再写出；两者都没有则重装一次并记录。
 - 副作用（已接受）：node/npm/npx 及所有全局 npm 包入口都会进 PATH，不落 `~/.local/bin`。
 
 ### 5.5 cargo（源码，D7）

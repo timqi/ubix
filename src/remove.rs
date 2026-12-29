@@ -60,6 +60,7 @@ pub fn remove_tool(
                 installed_at: Some(crate::now_iso8601()),
                 updated_at: Some(crate::now_iso8601()),
                 pre_remove: tool.pre_remove.clone(),
+                node: None,
             }
         }
     };
@@ -216,6 +217,7 @@ mod tests {
             installed_at: None,
             updated_at: None,
             pre_remove: None,
+            node: None,
         }
     }
 

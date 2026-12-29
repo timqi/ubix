@@ -233,18 +233,20 @@ pub fn current_default_node(runner: &dyn CommandRunner) -> Option<String> {
     }
 }
 
-/// Whether the live default node differs from what state recorded — i.e. an LTS
-/// jump occurred and npm tools must be reinstalled on the new default (§5.4).
+/// Whether the live default node differs from the one a tool was `recorded` as
+/// installed on, so the tool must be reinstalled on the new default (§5.4).
 pub fn lts_jump(recorded: Option<&str>, live: Option<&str>) -> bool {
     match (recorded, live) {
         (Some(r), Some(l)) => r != l,
-        // No recorded version yet but a live one exists → treat as (first) jump.
+        // Node never recorded → reinstall once, which records it.
         (None, Some(_)) => true,
         _ => false,
     }
 }
 
-pub fn install(tool: &ToolConfig, runner: &dyn CommandRunner) -> Result<InstallOutcome> {
+/// Install the package globally on the fnm default node; returns the outcome and
+/// that node's version.
+pub fn install(tool: &ToolConfig, runner: &dyn CommandRunner) -> Result<(InstallOutcome, String)> {
     let parsed = parse_spec(&tool.spec, SourceKind::Npm)?;
     if parsed.source != SourceKind::Npm {
         bail!("npm source received non-npm spec `{}`", tool.spec);
@@ -256,12 +258,12 @@ pub fn install(tool: &ToolConfig, runner: &dyn CommandRunner) -> Result<InstallO
         );
     }
     // Require a fnm DEFAULT node (not just fnm) so `npm` runs on the right node.
-    if !has_default_node(runner) {
+    let Some(node) = current_default_node(runner) else {
         bail!(
             "no fnm default node set; run `ubix bootstrap nodejs` \
              (installs fnm's default LTS) first"
         );
-    }
+    };
     // Run via `fnm exec --using=default -- npm …` (never bare `npm`, which may be
     // a mise/asdf shim on a different node).
     let args = global_install_args(&parsed.locator, tool.version.as_deref());
@@ -287,13 +289,14 @@ pub fn install(tool: &ToolConfig, runner: &dyn CommandRunner) -> Result<InstallO
         ),
         None => Vec::new(),
     };
-    Ok(InstallOutcome {
+    let outcome = InstallOutcome {
         installed_version: tool.version.clone().unwrap_or_else(|| "latest".into()),
         resolved_asset: None,
         install_paths,
         install_root: None,
         sha256: None,
-    })
+    };
+    Ok((outcome, node))
 }
 
 #[cfg(test)]
@@ -448,7 +451,8 @@ mod tests {
                 },
             );
         let t = ToolConfig::from_spec("npm:pnpm");
-        let out = install(&t, &runner).unwrap();
+        let (out, node) = install(&t, &runner).unwrap();
+        assert_eq!(node, "v22.14.0");
         // Recorded install path is the fnm alias-bin dir + linked bin name.
         assert_eq!(
             out.install_paths,
@@ -578,7 +582,8 @@ mod tests {
                 },
             );
         let t = ToolConfig::from_spec("npm:@deepseek-ai/dsh");
-        let out = install(&t, &runner).unwrap();
+        let (out, node) = install(&t, &runner).unwrap();
+        assert_eq!(node, "v22.14.0");
         assert_eq!(
             out.install_paths,
             vec![PathBuf::from("/home/u/.local/share/fnm/aliases/default/bin/dsh")]
@@ -608,7 +613,8 @@ mod tests {
                 },
             );
         let t = ToolConfig::from_spec("npm:@openai/codex");
-        let out = install(&t, &runner).unwrap();
+        let (out, node) = install(&t, &runner).unwrap();
+        assert_eq!(node, "v22.14.0");
         assert_eq!(
             out.install_paths,
             vec![PathBuf::from("/home/u/.local/share/fnm/aliases/default/bin/codex")]

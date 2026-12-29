@@ -19,14 +19,9 @@ pub struct State {
     #[serde(default = "default_schema_version")]
     pub schema_version: u32,
 
-    /// `[tools.<name>]` records plus the reserved `[tools._runtime]` section.
+    /// `[tools.<name>]` records.
     #[serde(default)]
     pub tools: BTreeMap<String, ToolRecord>,
-
-    /// `[tools._runtime]` — runtime facts (e.g. fnm default node). Kept separate
-    /// so it does not collide with real tool records.
-    #[serde(rename = "_runtime", default, skip_serializing_if = "Runtime::is_empty")]
-    pub runtime: Runtime,
 }
 
 fn default_schema_version() -> u32 {
@@ -38,22 +33,22 @@ impl Default for State {
         Self {
             schema_version: STATE_SCHEMA_VERSION,
             tools: BTreeMap::new(),
-            runtime: Runtime::default(),
         }
     }
 }
 
-/// `[tools._runtime]` (§4.5). All fields optional.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
-pub struct Runtime {
-    #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub node_default: Option<String>,
+/// The `[_runtime]` section older ubix wrote: one node version for all npm
+/// tools. Read only to seed [`ToolRecord::node`], never written.
+#[derive(Deserialize)]
+struct LegacyState {
+    #[serde(rename = "_runtime", default)]
+    runtime: LegacyRuntime,
 }
 
-impl Runtime {
-    pub fn is_empty(&self) -> bool {
-        self.node_default.is_none()
-    }
+#[derive(Deserialize, Default)]
+struct LegacyRuntime {
+    #[serde(default)]
+    node_default: Option<String>,
 }
 
 /// A per-tool state record (§4.5).
@@ -98,13 +93,26 @@ pub struct ToolRecord {
     /// Additive optional field — schema_version stays 1.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub pre_remove: Option<Vec<String>>,
+
+    /// The fnm default node an npm tool was installed on (e.g. `v22.14.0`), so
+    /// `upgrade` reinstalls it once that default moves (§5.4). `None` for other
+    /// sources and for npm records whose node was never recorded. Additive
+    /// optional field — schema_version stays 1.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub node: Option<String>,
 }
 
 impl State {
     /// Deserialize state from a TOML string, enforcing schema policy.
     pub fn from_toml(text: &str) -> Result<Self> {
-        let state: State = toml::from_str(text).context("parsing state.toml")?;
+        let mut state: State = toml::from_str(text).context("parsing state.toml")?;
         state.check_schema()?;
+        let legacy: LegacyState = toml::from_str(text).context("parsing state.toml")?;
+        if let Some(node) = legacy.runtime.node_default {
+            for rec in state.tools.values_mut().filter(|r| r.source == "npm") {
+                rec.node.get_or_insert_with(|| node.clone());
+            }
+        }
         Ok(state)
     }
 
@@ -130,7 +138,7 @@ impl State {
         }
     }
 
-    /// Whether a tool name is a real record (excludes the reserved runtime key).
+    /// The record of an installed tool, if any.
     pub fn tool(&self, name: &str) -> Option<&ToolRecord> {
         self.tools.get(name)
     }
@@ -254,6 +262,7 @@ mod tests {
             installed_at: Some("2026-07-02T08:45:00Z".into()),
             updated_at: Some("2026-07-02T08:45:00Z".into()),
             pre_remove: None,
+            node: None,
         }
     }
 
@@ -261,7 +270,7 @@ mod tests {
     fn roundtrip_serde() {
         let mut s = State::default();
         s.tools.insert("eza".into(), sample_record());
-        s.runtime.node_default = Some("v22.14.0".into());
+        s.tools.insert("pnpm".into(), ToolRecord { node: Some("v22.14.0".into()), ..sample_record() });
         let text = s.to_toml().unwrap();
         let back = State::from_toml(&text).unwrap();
         assert_eq!(s, back);
@@ -279,14 +288,33 @@ mod tests {
     }
 
     #[test]
-    fn roundtrip_without_runtime() {
-        let mut s = State::default();
-        s.tools.insert("eza".into(), sample_record());
-        let text = s.to_toml().unwrap();
-        // Runtime is empty, so it should not be serialized.
-        assert!(!text.contains("_runtime"));
-        let back = State::from_toml(&text).unwrap();
-        assert_eq!(s, back);
+    fn legacy_global_node_seeds_npm_records_only() {
+        let text = r#"
+schema_version = 1
+[tools.eza]
+source = "github"
+installed_version = "v1"
+install_paths = []
+[tools.old]
+source = "npm"
+installed_version = "1.0.0"
+install_paths = []
+[tools.new]
+source = "npm"
+installed_version = "1.0.0"
+install_paths = []
+node = "v24.0.0"
+[_runtime]
+node_default = "v22.14.0"
+"#;
+        let s = State::from_toml(text).unwrap();
+        assert_eq!(s.tools["eza"].node, None);
+        assert_eq!(s.tools["old"].node.as_deref(), Some("v22.14.0"));
+        assert_eq!(s.tools["new"].node.as_deref(), Some("v24.0.0"));
+        // The global is gone from the next save; the seeded values stay.
+        let saved = s.to_toml().unwrap();
+        assert!(!saved.contains("_runtime"), "{saved}");
+        assert_eq!(State::from_toml(&saved).unwrap(), s);
     }
 
     #[test]
@@ -342,7 +370,7 @@ mod tests {
         first.state.tools.insert("eza".into(), sample_record());
         first.save().unwrap();
         // Save happened; another save for good measure (upgrade --all does N saves).
-        first.state.runtime.node_default = Some("v22.14.0".into());
+        first.state.tools.insert("bat".into(), sample_record());
         first.save().unwrap();
 
         // The lock must STILL be held → a concurrent acquire fails fast.

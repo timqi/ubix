@@ -324,6 +324,7 @@ mod tests {
             installed_at: Some("2026-07-02T08:45:00Z".into()),
             updated_at: Some("2026-07-03T08:45:00Z".into()),
             pre_remove: None,
+            node: None,
         }
     }
 
